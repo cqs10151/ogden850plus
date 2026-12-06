@@ -1,0 +1,6 @@
+{
+  "name": "English Word Cycle System",
+  "description": "An elegant English word and sentence cycling application built on React + Node.js with high-fidelity pronunciation and gamified multi-stage learning loops.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,21 @@
+{
+  "kshine": {
+    "username": "kshine",
+    "progressIndex": 0,
+    "notebook": [],
+    "fsrsCards": {},
+    "dailySettings": {
+      "dailyNewWordGoal": 15,
+      "soundEnabled": true,
+      "stage4Mode": "tiles",
+      "geminiModel": "gemini-flash-latest"
+    },
+    "dailyLogs": {},
+    "customStages": [],
+    "globalStageProgress": {},
+    "readingWords": [],
+    "readingHistory": [],
+    "customArticles": [],
+    "savedAiStories": []
+  }
+}

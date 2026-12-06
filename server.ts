@@ -1,0 +1,1735 @@
+import "dotenv/config";
+import express from "express";
+import path from "path";
+import fs from "fs";
+import { createServer as createViteServer } from "vite";
+import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
+import { WORDS } from "./src/data/words";
+
+const app = express();
+const PORT = 3000;
+const DB_FILE = path.join(process.cwd(), "users_db.json");
+const SHARED_DB_FILE = path.join(process.cwd(), "shared_resources.json");
+
+app.use(express.json({ limit: "15mb" }));
+
+// Server-side Gemini client using GEMINI_API_KEY
+function getGeminiClient() {
+  const apiKey = (process.env.GEMINI_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_GEMINI_API_KEY") {
+    return null;
+  }
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: {
+      headers: {
+        "User-Agent": "aistudio-build",
+      },
+    },
+  });
+}
+
+function formatGeminiError(err: any, fallbackMsg: string): { status: number; message: string } {
+  const rawStatus = typeof err?.status === "number" ? err.status : 500;
+  const rawMsg = String(err?.message || "").trim();
+  const causeMsg = String(err?.cause?.message || err?.cause?.code || "").trim();
+
+  // Extract readable nested JSON error even if prefixed by SDK text
+  const jsonStart = rawMsg.indexOf("{");
+  if (jsonStart !== -1) {
+    try {
+      const parsed = JSON.parse(rawMsg.slice(jsonStart));
+      const nestedMsg = parsed?.error?.message;
+      const nestedStatusText = parsed?.error?.status;
+      const nestedCode = typeof parsed?.error?.code === "number" ? parsed.error.code : rawStatus;
+      if (nestedMsg) {
+        const statusPart = nestedStatusText ? `${nestedCode} ${nestedStatusText}` : `${nestedCode}`;
+        return {
+          status: nestedCode >= 400 && nestedCode < 600 ? nestedCode : 500,
+          message: `Gemini API 错误 (${statusPart}): ${nestedMsg}`,
+        };
+      }
+    } catch {
+      // fall through
+    }
+  }
+
+  if (causeMsg && !rawMsg.includes(causeMsg)) {
+    return {
+      status: rawStatus >= 400 && rawStatus < 600 ? rawStatus : 502,
+      message: `${rawMsg || fallbackMsg}（底层网络原因: ${causeMsg}）`,
+    };
+  }
+
+  return {
+    status: rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500,
+    message: rawMsg || fallbackMsg,
+  };
+}
+
+// Match clicked word (including simple inflections) against Stage 1 + customStages + readingWords
+function lookupLocalVocabulary(
+  rawWord: string,
+  user: any
+): { baseForm: string; phonetic: string; meaning: string } | null {
+  const map = new Map<string, { word: string; phonetic?: string; def_zh: string }>();
+  for (const w of WORDS) {
+    if (w.def_zh) map.set(w.word.toLowerCase(), w);
+  }
+  if (Array.isArray(user?.customStages)) {
+    for (const cs of user.customStages) {
+      if (Array.isArray(cs?.words)) {
+        for (const w of cs.words) {
+          if (w?.word && w?.def_zh) {
+            map.set(String(w.word).toLowerCase(), w);
+          }
+        }
+      }
+    }
+  }
+  if (Array.isArray(user?.readingWords)) {
+    for (const w of user.readingWords) {
+      if (w?.word && w?.def_zh) {
+        map.set(String(w.word).toLowerCase(), w);
+      }
+    }
+  }
+
+  const lower = rawWord.trim().toLowerCase();
+  const candidates: string[] = [lower];
+  if (lower.endsWith("ies") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("ied") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("es") && lower.length > 3) candidates.push(lower.slice(0, -2));
+  if (lower.endsWith("s") && lower.length > 2) candidates.push(lower.slice(0, -1));
+  if (lower.endsWith("ed") && lower.length > 3) {
+    candidates.push(lower.slice(0, -2));
+    candidates.push(lower.slice(0, -1));
+    if (lower.length > 4 && lower[lower.length - 3] === lower[lower.length - 4]) {
+      candidates.push(lower.slice(0, -3));
+    }
+  }
+  if (lower.endsWith("ing") && lower.length > 4) {
+    candidates.push(lower.slice(0, -3));
+    candidates.push(lower.slice(0, -3) + "e");
+    if (lower.length > 5 && lower[lower.length - 4] === lower[lower.length - 5]) {
+      candidates.push(lower.slice(0, -4));
+    }
+  }
+  if (lower.endsWith("ly") && lower.length > 4) candidates.push(lower.slice(0, -2));
+  if (lower.endsWith("er") && lower.length > 3) {
+    candidates.push(lower.slice(0, -2));
+    candidates.push(lower.slice(0, -1));
+  }
+
+  for (const cand of candidates) {
+    const hit = map.get(cand);
+    if (hit && hit.def_zh.trim()) {
+      return {
+        baseForm: hit.word,
+        phonetic: hit.phonetic || "",
+        meaning: hit.def_zh.trim(),
+      };
+    }
+  }
+  return null;
+}
+
+const POS_ABBR: Record<string, string> = {
+  noun: "n.",
+  verb: "v.",
+  adjective: "adj.",
+  adverb: "adv.",
+  pronoun: "pron.",
+  preposition: "prep.",
+  conjunction: "conj.",
+  interjection: "interj.",
+};
+
+async function translateViaMyMemory(text: string): Promise<string> {
+  if (!text.trim()) return "";
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=en|zh-CN`;
+    const resp = await fetch(url, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!resp.ok) return "";
+    const json: any = await resp.json();
+    const translated = json?.responseData?.translatedText;
+    if (typeof translated === "string" && translated.trim()) {
+      return translated.trim();
+    }
+  } catch {
+    // ignore timeout / network error
+  }
+  return "";
+}
+
+async function fetchDictionaryMeta(word: string): Promise<{ phonetic: string; pos: string; audioUrl: string }> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 4500);
+    const resp = await fetch(
+      `https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word.toLowerCase())}`,
+      { signal: controller.signal }
+    );
+    clearTimeout(timer);
+    if (!resp.ok) return { phonetic: "", pos: "", audioUrl: "" };
+    const data: any = await resp.json();
+    const entry = Array.isArray(data) ? data[0] : null;
+    if (!entry) return { phonetic: "", pos: "", audioUrl: "" };
+    const phonetic =
+      entry.phonetic || entry.phonetics?.find((p: any) => p?.text)?.text || "";
+    const audioObj =
+      entry.phonetics?.find((p: any) => p?.audio && String(p.audio).includes("-us.mp3")) ||
+      entry.phonetics?.find((p: any) => p?.audio);
+    const rawPos = entry.meanings?.[0]?.partOfSpeech || "";
+    return {
+      phonetic: String(phonetic || ""),
+      pos: POS_ABBR[String(rawPos).toLowerCase()] || "",
+      audioUrl: audioObj?.audio ? String(audioObj.audio) : "",
+    };
+  } catch {
+    return { phonetic: "", pos: "", audioUrl: "" };
+  }
+}
+
+interface SharedResourcesDB {
+  globalStages: any[];
+  globalArticles: any[];
+  globalAiStories: any[];
+}
+
+// Helper to read database
+function readDB(): Record<string, any> {
+  try {
+    if (!fs.existsSync(DB_FILE)) {
+      fs.writeFileSync(DB_FILE, JSON.stringify({}));
+    }
+    const data = fs.readFileSync(DB_FILE, "utf-8");
+    const parsed = JSON.parse(data);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+  } catch (err) {
+    console.error("Error reading database file, using empty db", err);
+    return {};
+  }
+}
+
+// Helper to write database
+function writeDB(data: any) {
+  try {
+    fs.writeFileSync(DB_FILE, JSON.stringify(data, null, 2));
+  } catch (err) {
+    console.error("Error writing database file", err);
+  }
+}
+
+function readSharedDB(): SharedResourcesDB {
+  try {
+    if (!fs.existsSync(SHARED_DB_FILE)) {
+      const initial: SharedResourcesDB = {
+        globalStages: [],
+        globalArticles: [],
+        globalAiStories: [],
+      };
+      fs.writeFileSync(SHARED_DB_FILE, JSON.stringify(initial, null, 2));
+      return initial;
+    }
+    const data = fs.readFileSync(SHARED_DB_FILE, "utf-8");
+    const parsed = JSON.parse(data);
+    return {
+      globalStages: Array.isArray(parsed?.globalStages) ? parsed.globalStages : [],
+      globalArticles: Array.isArray(parsed?.globalArticles) ? parsed.globalArticles : [],
+      globalAiStories: Array.isArray(parsed?.globalAiStories) ? parsed.globalAiStories : [],
+    };
+  } catch (err) {
+    console.error("Error reading shared resources file, using empty shared db", err);
+    return { globalStages: [], globalArticles: [], globalAiStories: [] };
+  }
+}
+
+function writeSharedDB(shared: SharedResourcesDB) {
+  try {
+    fs.writeFileSync(SHARED_DB_FILE, JSON.stringify(shared, null, 2));
+  } catch (err) {
+    console.error("Error writing shared resources file", err);
+  }
+}
+
+function normalizeUserRecord(user: any, username: string) {
+  const globalStageProgress: Record<string, number> = {};
+  if (user?.globalStageProgress && typeof user.globalStageProgress === "object") {
+    for (const [sid, val] of Object.entries(user.globalStageProgress)) {
+      const num = Number(val);
+      if (!isNaN(num) && num >= 0) {
+        globalStageProgress[sid] = Math.floor(num);
+      }
+    }
+  }
+
+  return {
+    username,
+    progressIndex: typeof user?.progressIndex === "number" ? user.progressIndex : 0,
+    notebook: Array.isArray(user?.notebook) ? user.notebook : [],
+    fsrsCards: user?.fsrsCards && typeof user.fsrsCards === "object" ? user.fsrsCards : {},
+    dailySettings:
+      user?.dailySettings && typeof user.dailySettings === "object"
+        ? {
+            dailyNewWordGoal:
+              typeof user.dailySettings.dailyNewWordGoal === "number" &&
+              user.dailySettings.dailyNewWordGoal >= 1
+                ? user.dailySettings.dailyNewWordGoal
+                : 15,
+            levelChunkSize: [10, 15, 20, 30, 50].includes(Number(user.dailySettings.levelChunkSize))
+              ? Number(user.dailySettings.levelChunkSize)
+              : "follow_daily",
+            soundEnabled:
+              typeof user.dailySettings.soundEnabled === "boolean"
+                ? user.dailySettings.soundEnabled
+                : true,
+            stage4Mode: user.dailySettings.stage4Mode === "cloze" ? "cloze" : "tiles",
+            geminiModel:
+              typeof user.dailySettings.geminiModel === "string" &&
+              user.dailySettings.geminiModel.trim()
+                ? user.dailySettings.geminiModel.trim()
+                : "gemini-flash-latest",
+          }
+        : {
+            dailyNewWordGoal: 15,
+            levelChunkSize: "follow_daily",
+            soundEnabled: true,
+            stage4Mode: "tiles",
+            geminiModel: "gemini-flash-latest",
+          },
+    dailyLogs: user?.dailyLogs && typeof user.dailyLogs === "object" ? user.dailyLogs : {},
+    customStages: Array.isArray(user?.customStages) ? user.customStages : [],
+    globalStageProgress,
+    readingWords: Array.isArray(user?.readingWords) ? user.readingWords : [],
+    readingHistory: Array.isArray(user?.readingHistory) ? user.readingHistory : [],
+    customArticles: Array.isArray(user?.customArticles) ? user.customArticles : [],
+    savedAiStories: Array.isArray(user?.savedAiStories) ? user.savedAiStories : [],
+  };
+}
+
+function collectUsedWordIds(db: Record<string, any>, shared: SharedResourcesDB): Set<number> {
+  const used = new Set<number>();
+  for (const w of WORDS) used.add(Number(w.id));
+  for (const gs of shared.globalStages) {
+    if (Array.isArray(gs?.words)) {
+      for (const w of gs.words) {
+        if (w?.id) used.add(Number(w.id));
+      }
+    }
+  }
+  for (const u of Object.values(db)) {
+    if (Array.isArray(u?.customStages)) {
+      for (const cs of u.customStages) {
+        if (Array.isArray(cs?.words)) {
+          for (const w of cs.words) {
+            if (w?.id) used.add(Number(w.id));
+          }
+        }
+      }
+    }
+    if (Array.isArray(u?.readingWords)) {
+      for (const w of u.readingWords) {
+        if (w?.id) used.add(Number(w.id));
+      }
+    }
+  }
+  return used;
+}
+
+function computeSuggestedNextWordId(db: Record<string, any>, shared: SharedResourcesDB): number {
+  let maxId = 10000;
+  for (const id of collectUsedWordIds(db, shared)) {
+    if (!isNaN(id) && id > maxId) maxId = id;
+  }
+  return maxId + 1;
+}
+
+// Migrate any historical customStages / customArticles without scope==='private' into shared_resources.json
+function migrateLegacySharedResources() {
+  const db = readDB();
+  const shared = readSharedDB();
+  let dbDirty = false;
+  let sharedDirty = false;
+
+  for (const [uname, rawUser] of Object.entries(db)) {
+    const user = normalizeUserRecord(rawUser, uname);
+    const remainingPrivateStages: any[] = [];
+
+    for (const cs of user.customStages) {
+      if (!cs || typeof cs.id !== "string" || !Array.isArray(cs.words)) continue;
+      if (cs.scope === "private") {
+        remainingPrivateStages.push({
+          ...cs,
+          scope: "private",
+          owner: cs.owner || uname,
+        });
+        continue;
+      }
+
+      // Migrate non-private stage to global
+      const userProg = Math.max(0, Number(cs.progressIndex) || 0);
+      let targetId = cs.id;
+      let targetStageNum = Number(cs.stageNumber) || 2;
+      const existingGlobal = shared.globalStages.find((gs) => gs?.id === targetId);
+
+      if (existingGlobal) {
+        const sameOwner = !existingGlobal.owner || existingGlobal.owner === (cs.owner || uname);
+        if (!sameOwner) {
+          targetStageNum =
+            shared.globalStages.length > 0
+              ? Math.max(2, ...shared.globalStages.map((s) => Number(s.stageNumber) || 2)) + 1
+              : 3;
+          targetId = `stage-${targetStageNum}-${uname}`;
+          shared.globalStages.push({
+            ...cs,
+            id: targetId,
+            stageNumber: targetStageNum,
+            progressIndex: 0,
+            scope: "global",
+            owner: cs.owner || uname,
+          });
+          sharedDirty = true;
+        }
+      } else {
+        shared.globalStages.push({
+          ...cs,
+          progressIndex: 0,
+          scope: "global",
+          owner: cs.owner || uname,
+        });
+        sharedDirty = true;
+      }
+
+      user.globalStageProgress[targetId] = Math.max(
+        user.globalStageProgress[targetId] || 0,
+        userProg
+      );
+      dbDirty = true;
+    }
+
+    if (remainingPrivateStages.length !== user.customStages.length) {
+      user.customStages = remainingPrivateStages;
+      dbDirty = true;
+    }
+
+    const remainingPrivateArticles: any[] = [];
+    for (const art of user.customArticles) {
+      if (!art || typeof art.id !== "string" || !Array.isArray(art.paragraphs)) continue;
+      if (art.scope === "private") {
+        remainingPrivateArticles.push({
+          ...art,
+          scope: "private",
+          owner: art.owner || uname,
+        });
+        continue;
+      }
+
+      if (!shared.globalArticles.some((ga) => ga?.id === art.id)) {
+        shared.globalArticles.push({
+          ...art,
+          scope: "global",
+          owner: art.owner || uname,
+        });
+        sharedDirty = true;
+      }
+      dbDirty = true;
+    }
+
+    if (remainingPrivateArticles.length !== user.customArticles.length) {
+      user.customArticles = remainingPrivateArticles;
+      dbDirty = true;
+    }
+
+    const remainingPrivateAiStories: any[] = [];
+    for (const story of user.savedAiStories) {
+      if (!story || typeof story.id !== "string" || !Array.isArray(story.paragraphs)) continue;
+      if (story.scope === "private") {
+        remainingPrivateAiStories.push({
+          ...story,
+          scope: "private",
+          owner: story.owner || uname,
+        });
+        continue;
+      }
+
+      if (!shared.globalAiStories.some((gs) => gs?.id === story.id)) {
+        shared.globalAiStories.push({
+          ...story,
+          scope: "global",
+          owner: story.owner || uname,
+        });
+        sharedDirty = true;
+      }
+      dbDirty = true;
+    }
+
+    if (remainingPrivateAiStories.length !== user.savedAiStories.length) {
+      user.savedAiStories = remainingPrivateAiStories;
+      dbDirty = true;
+    }
+
+    db[uname] = user;
+  }
+
+  if (sharedDirty) writeSharedDB(shared);
+  if (dbDirty) writeDB(db);
+}
+
+// Build user payload sent to client: merges globalStages (with this user's own progressIndex) + private stages,
+// globalArticles + user's private articles, and globalAiStories + user's private AI stories
+function buildClientUserRecord(user: any, shared: SharedResourcesDB, db: Record<string, any>) {
+  const normalized = normalizeUserRecord(user, user.username);
+
+  const globalStageIds = new Set<string>();
+  const hydratedGlobalStages = shared.globalStages.map((gs) => {
+    globalStageIds.add(String(gs.id));
+    const wordCount = Array.isArray(gs.words) ? gs.words.length : 0;
+    const rawProg = normalized.globalStageProgress[gs.id] ?? 0;
+    return {
+      ...gs,
+      scope: "global" as const,
+      owner: gs.owner || normalized.username,
+      progressIndex: Math.min(Math.max(0, Number(rawProg) || 0), wordCount),
+    };
+  });
+
+  const hydratedPrivateStages = normalized.customStages
+    .filter((cs) => cs && !globalStageIds.has(String(cs.id)))
+    .map((cs) => ({
+      ...cs,
+      scope: "private" as const,
+      owner: cs.owner || normalized.username,
+    }));
+
+  const mergedStages = [...hydratedGlobalStages, ...hydratedPrivateStages].sort(
+    (a, b) => (Number(a.stageNumber) || 99) - (Number(b.stageNumber) || 99)
+  );
+
+  const globalArticleIds = new Set<string>();
+  const hydratedGlobalArticles = shared.globalArticles.map((ga) => {
+    globalArticleIds.add(String(ga.id));
+    return {
+      ...ga,
+      scope: "global" as const,
+      owner: ga.owner || normalized.username,
+    };
+  });
+
+  const hydratedPrivateArticles = normalized.customArticles
+    .filter((ca) => ca && !globalArticleIds.has(String(ca.id)))
+    .map((ca) => ({
+      ...ca,
+      scope: "private" as const,
+      owner: ca.owner || normalized.username,
+    }));
+
+  const mergedArticles = [...hydratedGlobalArticles, ...hydratedPrivateArticles]
+    .sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime();
+      const tb = new Date(b.createdAt || 0).getTime();
+      return tb - ta;
+    })
+    .slice(0, 150);
+
+  const globalAiStoryIds = new Set<string>();
+  const hydratedGlobalAiStories = shared.globalAiStories.map((gs) => {
+    globalAiStoryIds.add(String(gs.id));
+    return {
+      ...gs,
+      scope: "global" as const,
+      owner: gs.owner || normalized.username,
+    };
+  });
+
+  const hydratedPrivateAiStories = normalized.savedAiStories
+    .filter((ps) => ps && !globalAiStoryIds.has(String(ps.id)))
+    .map((ps) => ({
+      ...ps,
+      scope: "private" as const,
+      owner: ps.owner || normalized.username,
+    }));
+
+  const mergedAiStories = [...hydratedGlobalAiStories, ...hydratedPrivateAiStories]
+    .sort((a, b) => {
+      const ta = new Date(a.createdAt || 0).getTime();
+      const tb = new Date(b.createdAt || 0).getTime();
+      return tb - ta;
+    })
+    .slice(0, 100);
+
+  return {
+    ...normalized,
+    customStages: mergedStages,
+    customArticles: mergedArticles,
+    savedAiStories: mergedAiStories,
+    suggestedNextWordId: computeSuggestedNextWordId(db, shared),
+  };
+}
+
+// Select 15~20 words learned or reviewed in the last 3 days; if < 5 recent words, fall back to first 15 words of active stage
+function selectRecentTargetWords(
+  user: any,
+  activeStageId?: string
+): {
+  targetWords: string[];
+  fallbackUsed: boolean;
+  fallbackNotice?: string;
+} {
+  const wordById = new Map<number, string>();
+  for (const w of WORDS) {
+    wordById.set(w.id, w.word);
+  }
+  if (Array.isArray(user?.customStages)) {
+    for (const cs of user.customStages) {
+      if (Array.isArray(cs?.words)) {
+        for (const w of cs.words) {
+          if (w?.id && w?.word) wordById.set(Number(w.id), String(w.word));
+        }
+      }
+    }
+  }
+  if (Array.isArray(user?.readingWords)) {
+    for (const w of user.readingWords) {
+      if (w?.id && w?.word) wordById.set(Number(w.id), String(w.word));
+    }
+  }
+
+  const threeDaysAgo = Date.now() - 3 * 24 * 60 * 60 * 1000;
+  const recentEntries: { word: string; ts: number }[] = [];
+  const otherCardEntries: { word: string; ts: number }[] = [];
+
+  if (user?.fsrsCards && typeof user.fsrsCards === "object") {
+    for (const [idStr, card] of Object.entries<any>(user.fsrsCards)) {
+      const id = Number(idStr);
+      const wordText = wordById.get(id);
+      if (!wordText || !card) continue;
+
+      const lastReviewMs = card.last_review ? new Date(card.last_review).getTime() : 0;
+      const dueMs = card.due ? new Date(card.due).getTime() : 0;
+
+      if (lastReviewMs >= threeDaysAgo) {
+        recentEntries.push({ word: wordText, ts: lastReviewMs });
+      } else if (!card.last_review && dueMs >= threeDaysAgo && dueMs <= Date.now() + 60000) {
+        recentEntries.push({ word: wordText, ts: dueMs });
+      } else {
+        otherCardEntries.push({ word: wordText, ts: lastReviewMs || dueMs || 0 });
+      }
+    }
+  }
+
+  recentEntries.sort((a, b) => b.ts - a.ts);
+  otherCardEntries.sort((a, b) => b.ts - a.ts);
+
+  const uniqueRecent: string[] = [];
+  const seenRecent = new Set<string>();
+  for (const item of recentEntries) {
+    const norm = item.word.trim().toLowerCase();
+    if (!norm || seenRecent.has(norm)) continue;
+    seenRecent.add(norm);
+    uniqueRecent.push(item.word.trim());
+  }
+
+  // If fewer than 5 words learned/reviewed in the last 3 days, pick first 15 words of the current stage
+  if (uniqueRecent.length < 5) {
+    const stageSelected: string[] = [];
+    const seenStage = new Set<string>();
+    const addStageWord = (w: string) => {
+      const norm = w.trim().toLowerCase();
+      if (!norm || seenStage.has(norm)) return;
+      seenStage.add(norm);
+      stageSelected.push(w.trim());
+    };
+
+    const customStage =
+      activeStageId && activeStageId !== "stage-1" && Array.isArray(user?.customStages)
+        ? user.customStages.find((s: any) => s?.id === activeStageId)
+        : null;
+
+    const stageWordsList =
+      customStage && Array.isArray(customStage.words) && customStage.words.length > 0
+        ? customStage.words
+        : WORDS;
+
+    for (const w of stageWordsList) {
+      if (stageSelected.length >= 15) break;
+      if (w?.word) addStageWord(String(w.word));
+    }
+    if (stageSelected.length < 15) {
+      for (const w of WORDS) {
+        if (stageSelected.length >= 15) break;
+        addStageWord(w.word);
+      }
+    }
+
+    const stageName = customStage?.title || "Ogden 850 核心词";
+    return {
+      targetWords: stageSelected.slice(0, 15),
+      fallbackUsed: true,
+      fallbackNotice: `近 3 天新学/复习词汇不足 5 个，已自动为您选取「${stageName}」前 15 个核心词生成今日小故事。`,
+    };
+  }
+
+  const selected: string[] = [];
+  const seen = new Set<string>();
+  const addWord = (w: string) => {
+    const norm = w.trim().toLowerCase();
+    if (!norm || seen.has(norm)) return;
+    seen.add(norm);
+    selected.push(w.trim());
+  };
+
+  for (const wordText of uniqueRecent) {
+    if (selected.length >= 20) break;
+    addWord(wordText);
+  }
+
+  // Pad to 15 if between 5 and 14
+  if (selected.length < 15) {
+    for (const item of otherCardEntries) {
+      if (selected.length >= 16) break;
+      addWord(item.word);
+    }
+  }
+
+  if (selected.length < 15 && typeof user?.progressIndex === "number" && user.progressIndex > 0) {
+    const learnedSlice = WORDS.slice(0, Math.min(user.progressIndex, WORDS.length)).reverse();
+    for (const w of learnedSlice) {
+      if (selected.length >= 16) break;
+      addWord(w.word);
+    }
+  }
+
+  if (selected.length < 15 && Array.isArray(user?.notebook)) {
+    for (const id of user.notebook) {
+      if (selected.length >= 16) break;
+      const w = wordById.get(Number(id));
+      if (w) addWord(w);
+    }
+  }
+
+  if (selected.length < 15) {
+    const dayOffset = Math.floor(Date.now() / (24 * 60 * 60 * 1000)) % Math.max(1, WORDS.length - 40);
+    for (let i = 0; i < WORDS.length && selected.length < 16; i++) {
+      const candidate = WORDS[(dayOffset + i * 7) % WORDS.length];
+      if (candidate && candidate.word.length >= 3) {
+        addWord(candidate.word);
+      }
+    }
+  }
+
+  return {
+    targetWords: selected.slice(0, 20),
+    fallbackUsed: false,
+  };
+}
+
+// Ensure database files exist and migrate historical stages/articles to global on startup
+readDB();
+readSharedDB();
+migrateLegacySharedResources();
+
+// API: Login with username (creates user if not exists)
+app.post("/api/login", (req, res) => {
+  const { username } = req.body;
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+
+  if (!db[trimmedUsername]) {
+    db[trimmedUsername] = normalizeUserRecord({}, trimmedUsername);
+    writeDB(db);
+  } else {
+    const normalized = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+    db[trimmedUsername] = normalized;
+    writeDB(db);
+  }
+
+  res.json(buildClientUserRecord(db[trimmedUsername], shared, db));
+});
+
+// API: Save user progress (keeps global stages/articles isolated from non-owner edits)
+app.post("/api/save", (req, res) => {
+  const {
+    username,
+    progressIndex,
+    notebook,
+    fsrsCards,
+    dailySettings,
+    dailyLogs,
+    customStages,
+    readingWords,
+    readingHistory,
+    customArticles,
+    savedAiStories,
+  } = req.body;
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+
+  const existing = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+  const globalStageIds = new Set(shared.globalStages.map((gs) => String(gs.id)));
+  const globalArticleIds = new Set(shared.globalArticles.map((ga) => String(ga.id)));
+  const globalAiStoryIds = new Set(shared.globalAiStories.map((gs) => String(gs.id)));
+
+  const nextGlobalStageProgress = { ...existing.globalStageProgress };
+  let nextPrivateStages = existing.customStages;
+
+  if (Array.isArray(customStages)) {
+    const incomingPrivate: any[] = [];
+    for (const cs of customStages) {
+      if (!cs || typeof cs.id !== "string") continue;
+      if (globalStageIds.has(cs.id)) {
+        // Strictly update only THIS user's progressIndex on global stages
+        const globalDef = shared.globalStages.find((gs) => gs.id === cs.id);
+        const maxLen = Array.isArray(globalDef?.words) ? globalDef.words.length : Number.MAX_SAFE_INTEGER;
+        nextGlobalStageProgress[cs.id] = Math.min(Math.max(0, Number(cs.progressIndex) || 0), maxLen);
+      } else if (cs.scope === "private") {
+        incomingPrivate.push({
+          ...cs,
+          scope: "private",
+          owner: cs.owner || trimmedUsername,
+        });
+      }
+    }
+    nextPrivateStages = incomingPrivate;
+  }
+
+  let nextPrivateArticles = existing.customArticles;
+  if (Array.isArray(customArticles)) {
+    nextPrivateArticles = customArticles
+      .filter((a: any) => a && typeof a.id === "string" && !globalArticleIds.has(a.id) && a.scope === "private")
+      .map((a: any) => ({
+        ...a,
+        scope: "private",
+        owner: a.owner || trimmedUsername,
+      }));
+  }
+
+  let nextPrivateAiStories = existing.savedAiStories;
+  if (Array.isArray(savedAiStories)) {
+    nextPrivateAiStories = savedAiStories
+      .filter((s: any) => s && typeof s.id === "string" && !globalAiStoryIds.has(s.id) && s.scope === "private")
+      .map((s: any) => ({
+        ...s,
+        scope: "private",
+        owner: s.owner || trimmedUsername,
+      }));
+  }
+
+  db[trimmedUsername] = {
+    username: trimmedUsername,
+    progressIndex: typeof progressIndex === "number" ? progressIndex : existing.progressIndex,
+    notebook: Array.isArray(notebook) ? notebook : existing.notebook,
+    fsrsCards: fsrsCards && typeof fsrsCards === "object" ? fsrsCards : existing.fsrsCards,
+    dailySettings:
+      dailySettings && typeof dailySettings === "object" ? dailySettings : existing.dailySettings,
+    dailyLogs: dailyLogs && typeof dailyLogs === "object" ? dailyLogs : existing.dailyLogs,
+    customStages: nextPrivateStages,
+    globalStageProgress: nextGlobalStageProgress,
+    readingWords: Array.isArray(readingWords) ? readingWords : existing.readingWords,
+    readingHistory: Array.isArray(readingHistory) ? readingHistory : existing.readingHistory,
+    customArticles: nextPrivateArticles,
+    savedAiStories: nextPrivateAiStories,
+  };
+
+  writeDB(db);
+  res.json({ success: true, user: buildClientUserRecord(db[trimmedUsername], shared, db) });
+});
+
+// API: Get user progress
+app.get("/api/user/:username", (req, res) => {
+  const { username } = req.params;
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = db[username.trim()];
+  if (!user) {
+    return res.status(404).json({ error: "User not found" });
+  }
+  res.json(buildClientUserRecord(normalizeUserRecord(user, username.trim()), shared, db));
+});
+
+// API: Import or append a custom wordbook stage (global or private)
+app.post("/api/stages/import", (req, res) => {
+  const { username, targetMode, newStageTitle, importedWords, scope } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!Array.isArray(importedWords) || importedWords.length === 0) {
+    return res.status(400).json({ error: "导入词条不能为空" });
+  }
+
+  const trimmedUsername = username.trim();
+  const desiredScope: "global" | "private" = scope === "private" ? "private" : "global";
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  // Allocate globally unique Word IDs to prevent cross-user FSRS/wordById collisions
+  const usedWordIds = collectUsedWordIds(db, shared);
+  let nextId = computeSuggestedNextWordId(db, shared);
+
+  const sanitizedIncoming = importedWords
+    .filter((w: any) => w && typeof w.word === "string" && w.word.trim())
+    .map((w: any) => {
+      let wid = Number(w.id);
+      if (isNaN(wid) || wid <= 0 || usedWordIds.has(wid)) {
+        wid = nextId++;
+      }
+      usedWordIds.add(wid);
+      return {
+        id: wid,
+        word: String(w.word).trim(),
+        phonetic: typeof w.phonetic === "string" ? w.phonetic.trim() : undefined,
+        def_zh: typeof w.def_zh === "string" ? w.def_zh.trim() : "",
+        en_example: typeof w.en_example === "string" ? w.en_example.trim() : "",
+        zh_example: typeof w.zh_example === "string" ? w.zh_example.trim() : "",
+      };
+    });
+
+  if (sanitizedIncoming.length === 0) {
+    return res.status(400).json({ error: "未检测到有效的导入单词" });
+  }
+
+  let targetStageId = "stage-2";
+
+  if (targetMode === "stage-2") {
+    const existingGlobalStage2Idx = shared.globalStages.findIndex((s) => s.id === "stage-2");
+    const existingPrivateStage2Idx = user.customStages.findIndex((s) => s.id === "stage-2");
+
+    if (existingGlobalStage2Idx !== -1) {
+      const existingGlobal = shared.globalStages[existingGlobalStage2Idx];
+      if (existingGlobal.owner && existingGlobal.owner !== trimmedUsername) {
+        return res.status(403).json({
+          error: `Stage 2 已被 ${existingGlobal.owner} 创建为全局词书，您无法修改或追加，请新建独立 Stage。`,
+        });
+      }
+      const existingSet = new Set(
+        (existingGlobal.words || []).map((w: any) => String(w.word).toLowerCase())
+      );
+      const uniqueAdd = sanitizedIncoming.filter((w) => !existingSet.has(w.word.toLowerCase()));
+      const updatedStage = {
+        ...existingGlobal,
+        words: [...(existingGlobal.words || []), ...uniqueAdd],
+        scope: desiredScope,
+        owner: existingGlobal.owner || trimmedUsername,
+      };
+
+      if (desiredScope === "global") {
+        shared.globalStages[existingGlobalStage2Idx] = { ...updatedStage, progressIndex: 0 };
+      } else {
+        const ownerProg = user.globalStageProgress["stage-2"] || 0;
+        delete user.globalStageProgress["stage-2"];
+        shared.globalStages.splice(existingGlobalStage2Idx, 1);
+        user.customStages.unshift({ ...updatedStage, progressIndex: ownerProg });
+      }
+    } else if (existingPrivateStage2Idx !== -1) {
+      const existingPriv = user.customStages[existingPrivateStage2Idx];
+      const existingSet = new Set(
+        (existingPriv.words || []).map((w: any) => String(w.word).toLowerCase())
+      );
+      const uniqueAdd = sanitizedIncoming.filter((w) => !existingSet.has(w.word.toLowerCase()));
+      const updatedStage = {
+        ...existingPriv,
+        words: [...(existingPriv.words || []), ...uniqueAdd],
+        scope: desiredScope,
+        owner: trimmedUsername,
+      };
+      if (desiredScope === "global") {
+        const ownerProg = Number(existingPriv.progressIndex) || 0;
+        user.customStages.splice(existingPrivateStage2Idx, 1);
+        user.globalStageProgress["stage-2"] = ownerProg;
+        shared.globalStages.unshift({ ...updatedStage, progressIndex: 0 });
+      } else {
+        user.customStages[existingPrivateStage2Idx] = updatedStage;
+      }
+    } else {
+      const createdStage = {
+        id: "stage-2",
+        stageNumber: 2,
+        title: typeof newStageTitle === "string" && newStageTitle.trim() ? newStageTitle.trim() : "进阶扩展词库",
+        words: sanitizedIncoming,
+        progressIndex: 0,
+        createdAt: new Date().toISOString(),
+        scope: desiredScope,
+        owner: trimmedUsername,
+      };
+      if (desiredScope === "global") {
+        user.globalStageProgress["stage-2"] = 0;
+        shared.globalStages.unshift(createdStage);
+      } else {
+        user.customStages.unshift(createdStage);
+      }
+    }
+  } else {
+    const allStageNums = [
+      ...shared.globalStages.map((s) => Number(s.stageNumber) || 2),
+      ...user.customStages.map((s) => Number(s.stageNumber) || 2),
+    ];
+    const nextNum = allStageNums.length > 0 ? Math.max(2, ...allStageNums) + 1 : 3;
+    targetStageId = `stage-${nextNum}-${Date.now()}`;
+    const createdStage = {
+      id: targetStageId,
+      stageNumber: nextNum,
+      title:
+        typeof newStageTitle === "string" && newStageTitle.trim()
+          ? newStageTitle.trim()
+          : `扩展词库 Stage ${nextNum}`,
+      words: sanitizedIncoming,
+      progressIndex: 0,
+      createdAt: new Date().toISOString(),
+      scope: desiredScope,
+      owner: trimmedUsername,
+    };
+    if (desiredScope === "global") {
+      user.globalStageProgress[targetStageId] = 0;
+      shared.globalStages.push(createdStage);
+    } else {
+      user.customStages.push(createdStage);
+    }
+  }
+
+  db[trimmedUsername] = user;
+  writeSharedDB(shared);
+  writeDB(db);
+
+  return res.json({
+    success: true,
+    targetStageId,
+    user: buildClientUserRecord(user, shared, db),
+  });
+});
+
+// API: Toggle visibility scope (global <-> private) for a custom stage (creator only)
+app.post("/api/stages/scope", (req, res) => {
+  const { username, stageId, scope } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!stageId || (scope !== "global" && scope !== "private")) {
+    return res.status(400).json({ error: "Invalid stageId or scope" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalStages.findIndex((s) => s.id === stageId);
+  if (globalIdx !== -1) {
+    const stage = shared.globalStages[globalIdx];
+    if (stage.owner && stage.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有词书创建者可以修改可见范围" });
+    }
+    if (scope === "private") {
+      const ownerProg = user.globalStageProgress[stageId] ?? 0;
+      delete user.globalStageProgress[stageId];
+      shared.globalStages.splice(globalIdx, 1);
+      user.customStages.push({
+        ...stage,
+        scope: "private",
+        owner: stage.owner || trimmedUsername,
+        progressIndex: ownerProg,
+      });
+      db[trimmedUsername] = user;
+      writeSharedDB(shared);
+      writeDB(db);
+    }
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.customStages.findIndex((s) => s.id === stageId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该词书" });
+  }
+  const privStage = user.customStages[privIdx];
+  if (privStage.owner && privStage.owner !== trimmedUsername) {
+    return res.status(403).json({ error: "只有词书创建者可以修改可见范围" });
+  }
+
+  if (scope === "global") {
+    const ownerProg = Number(privStage.progressIndex) || 0;
+    user.customStages.splice(privIdx, 1);
+
+    // Prevent ID collision if another user already owns a global stage with same ID (e.g. stage-2)
+    let finalId = privStage.id;
+    let finalStageNum = Number(privStage.stageNumber) || 2;
+    if (shared.globalStages.some((gs) => gs.id === finalId)) {
+      finalStageNum =
+        shared.globalStages.length > 0
+          ? Math.max(2, ...shared.globalStages.map((s) => Number(s.stageNumber) || 2)) + 1
+          : 3;
+      finalId = `stage-${finalStageNum}-${Date.now()}`;
+    }
+
+    user.globalStageProgress[finalId] = ownerProg;
+    shared.globalStages.push({
+      ...privStage,
+      id: finalId,
+      stageNumber: finalStageNum,
+      progressIndex: 0,
+      scope: "global",
+      owner: trimmedUsername,
+    });
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+  }
+
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Delete custom stage (creator only for global stages)
+app.post("/api/stages/delete", (req, res) => {
+  const { username, stageId } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!stageId) {
+    return res.status(400).json({ error: "stageId is required" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalStages.findIndex((s) => s.id === stageId);
+  if (globalIdx !== -1) {
+    const stage = shared.globalStages[globalIdx];
+    if (stage.owner && stage.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有词书创建者可以删除全局共享词书" });
+    }
+    shared.globalStages.splice(globalIdx, 1);
+    delete user.globalStageProgress[stageId];
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.customStages.findIndex((s) => s.id === stageId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该词书" });
+  }
+  user.customStages.splice(privIdx, 1);
+  db[trimmedUsername] = user;
+  writeDB(db);
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Save custom reading article (global or private)
+app.post("/api/articles/save", (req, res) => {
+  const { username, article } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!article || typeof article.id !== "string" || !Array.isArray(article.paragraphs)) {
+    return res.status(400).json({ error: "Invalid article payload" });
+  }
+
+  const trimmedUsername = username.trim();
+  const desiredScope: "global" | "private" = article.scope === "private" ? "private" : "global";
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const existingGlobalIdx = shared.globalArticles.findIndex((a) => a.id === article.id);
+  if (existingGlobalIdx !== -1) {
+    const existing = shared.globalArticles[existingGlobalIdx];
+    if (existing.owner && existing.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有文章创建者可以修改全局共享文章" });
+    }
+  }
+
+  const cleanArticle = {
+    id: String(article.id),
+    title: String(article.title || "自定义阅读短文").trim() || "自定义阅读短文",
+    titleCn: typeof article.titleCn === "string" ? article.titleCn : undefined,
+    source: "custom" as const,
+    paragraphs: article.paragraphs
+      .filter((p: any) => p && typeof p.en === "string")
+      .map((p: any) => ({ en: String(p.en), zh: String(p.zh || "") })),
+    targetWords: Array.isArray(article.targetWords) ? article.targetWords.map(String) : [],
+    createdAt: typeof article.createdAt === "string" ? article.createdAt : new Date().toISOString(),
+    scope: desiredScope,
+    owner: trimmedUsername,
+  };
+
+  if (desiredScope === "global") {
+    user.customArticles = user.customArticles.filter((a: any) => a.id !== cleanArticle.id);
+    shared.globalArticles = [
+      cleanArticle,
+      ...shared.globalArticles.filter((a: any) => a.id !== cleanArticle.id),
+    ].slice(0, 120);
+  } else {
+    if (existingGlobalIdx !== -1) {
+      shared.globalArticles.splice(existingGlobalIdx, 1);
+    }
+    user.customArticles = [
+      cleanArticle,
+      ...user.customArticles.filter((a: any) => a.id !== cleanArticle.id),
+    ].slice(0, 100);
+  }
+
+  db[trimmedUsername] = user;
+  writeSharedDB(shared);
+  writeDB(db);
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Toggle visibility scope (global <-> private) for a custom article (creator only)
+app.post("/api/articles/scope", (req, res) => {
+  const { username, articleId, scope } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!articleId || (scope !== "global" && scope !== "private")) {
+    return res.status(400).json({ error: "Invalid articleId or scope" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalArticles.findIndex((a) => a.id === articleId);
+  if (globalIdx !== -1) {
+    const art = shared.globalArticles[globalIdx];
+    if (art.owner && art.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有文章创建者可以修改可见范围" });
+    }
+    if (scope === "private") {
+      shared.globalArticles.splice(globalIdx, 1);
+      user.customArticles.unshift({
+        ...art,
+        scope: "private",
+        owner: art.owner || trimmedUsername,
+      });
+      db[trimmedUsername] = user;
+      writeSharedDB(shared);
+      writeDB(db);
+    }
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.customArticles.findIndex((a) => a.id === articleId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该文章" });
+  }
+  const privArt = user.customArticles[privIdx];
+  if (privArt.owner && privArt.owner !== trimmedUsername) {
+    return res.status(403).json({ error: "只有文章创建者可以修改可见范围" });
+  }
+  if (scope === "global") {
+    user.customArticles.splice(privIdx, 1);
+    shared.globalArticles.unshift({
+      ...privArt,
+      scope: "global",
+      owner: trimmedUsername,
+    });
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+  }
+
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Delete custom reading article (creator only for global articles)
+app.post("/api/articles/delete", (req, res) => {
+  const { username, articleId } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!articleId) {
+    return res.status(400).json({ error: "articleId is required" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalArticles.findIndex((a) => a.id === articleId);
+  if (globalIdx !== -1) {
+    const art = shared.globalArticles[globalIdx];
+    if (art.owner && art.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有文章创建者可以删除全局共享文章" });
+    }
+    shared.globalArticles.splice(globalIdx, 1);
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.customArticles.findIndex((a) => a.id === articleId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该文章" });
+  }
+  user.customArticles.splice(privIdx, 1);
+  db[trimmedUsername] = user;
+  writeDB(db);
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Save AI story (global or private, default global)
+app.post("/api/ai-stories/save", (req, res) => {
+  const { username, story } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!story || typeof story.id !== "string" || !Array.isArray(story.paragraphs)) {
+    return res.status(400).json({ error: "Invalid AI story payload" });
+  }
+
+  const trimmedUsername = username.trim();
+  const desiredScope: "global" | "private" = story.scope === "private" ? "private" : "global";
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const existingGlobalIdx = shared.globalAiStories.findIndex((s) => s.id === story.id);
+  if (existingGlobalIdx !== -1) {
+    const existing = shared.globalAiStories[existingGlobalIdx];
+    if (existing.owner && existing.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有故事创建者可以修改全局 AI 故事" });
+    }
+  }
+
+  const cleanStory = {
+    id: String(story.id),
+    title: String(story.title || "Daily Story").trim() || "Daily Story",
+    titleCn: typeof story.titleCn === "string" ? story.titleCn : "",
+    source: "ai-story" as const,
+    paragraphs: story.paragraphs
+      .filter((p: any) => p && typeof p.en === "string")
+      .map((p: any) => ({ en: String(p.en), zh: String(p.zh || "") })),
+    targetWords: Array.isArray(story.targetWords) ? story.targetWords.map(String) : [],
+    createdAt: typeof story.createdAt === "string" ? story.createdAt : new Date().toISOString(),
+    scope: desiredScope,
+    owner: trimmedUsername,
+  };
+
+  if (desiredScope === "global") {
+    user.savedAiStories = user.savedAiStories.filter((s: any) => s.id !== cleanStory.id);
+    shared.globalAiStories = [
+      cleanStory,
+      ...shared.globalAiStories.filter((s: any) => s.id !== cleanStory.id),
+    ].slice(0, 100);
+  } else {
+    if (existingGlobalIdx !== -1) {
+      shared.globalAiStories.splice(existingGlobalIdx, 1);
+    }
+    user.savedAiStories = [
+      cleanStory,
+      ...user.savedAiStories.filter((s: any) => s.id !== cleanStory.id),
+    ].slice(0, 80);
+  }
+
+  db[trimmedUsername] = user;
+  writeSharedDB(shared);
+  writeDB(db);
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Toggle visibility scope (global <-> private) for an AI story (creator only)
+app.post("/api/ai-stories/scope", (req, res) => {
+  const { username, storyId, scope } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!storyId || (scope !== "global" && scope !== "private")) {
+    return res.status(400).json({ error: "Invalid storyId or scope" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalAiStories.findIndex((s) => s.id === storyId);
+  if (globalIdx !== -1) {
+    const story = shared.globalAiStories[globalIdx];
+    if (story.owner && story.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有故事创建者可以修改可见范围" });
+    }
+    if (scope === "private") {
+      shared.globalAiStories.splice(globalIdx, 1);
+      user.savedAiStories.unshift({
+        ...story,
+        scope: "private",
+        owner: story.owner || trimmedUsername,
+      });
+      db[trimmedUsername] = user;
+      writeSharedDB(shared);
+      writeDB(db);
+    }
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.savedAiStories.findIndex((s) => s.id === storyId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该 AI 故事" });
+  }
+  const privStory = user.savedAiStories[privIdx];
+  if (privStory.owner && privStory.owner !== trimmedUsername) {
+    return res.status(403).json({ error: "只有故事创建者可以修改可见范围" });
+  }
+  if (scope === "global") {
+    user.savedAiStories.splice(privIdx, 1);
+    shared.globalAiStories.unshift({
+      ...privStory,
+      scope: "global",
+      owner: trimmedUsername,
+    });
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+  }
+
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// API: Delete AI story (creator only for global stories)
+app.post("/api/ai-stories/delete", (req, res) => {
+  const { username, storyId } = req.body || {};
+  if (!username || typeof username !== "string" || !username.trim()) {
+    return res.status(400).json({ error: "Username is required" });
+  }
+  if (!storyId) {
+    return res.status(400).json({ error: "storyId is required" });
+  }
+
+  const trimmedUsername = username.trim();
+  const db = readDB();
+  const shared = readSharedDB();
+  const user = normalizeUserRecord(db[trimmedUsername], trimmedUsername);
+
+  const globalIdx = shared.globalAiStories.findIndex((s) => s.id === storyId);
+  if (globalIdx !== -1) {
+    const story = shared.globalAiStories[globalIdx];
+    if (story.owner && story.owner !== trimmedUsername) {
+      return res.status(403).json({ error: "只有故事创建者可以删除全局共享 AI 故事" });
+    }
+    shared.globalAiStories.splice(globalIdx, 1);
+    db[trimmedUsername] = user;
+    writeSharedDB(shared);
+    writeDB(db);
+    return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+  }
+
+  const privIdx = user.savedAiStories.findIndex((s) => s.id === storyId);
+  if (privIdx === -1) {
+    return res.status(404).json({ error: "未找到该 AI 故事" });
+  }
+  user.savedAiStories.splice(privIdx, 1);
+  db[trimmedUsername] = user;
+  writeDB(db);
+  return res.json({ success: true, user: buildClientUserRecord(user, shared, db) });
+});
+
+// Helper to build model config with sufficient maxOutputTokens + ThinkingLevel.LOW for Gemini 3/4 thinking models
+function buildThinkingAwareConfig(modelName: string, baseConfig: Record<string, any> = {}) {
+  const isGemini3Or4 = /^gemini-(3|4)/i.test(modelName);
+  return {
+    ...baseConfig,
+    maxOutputTokens: baseConfig.maxOutputTokens ?? 8192,
+    ...(isGemini3Or4
+      ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
+      : {}),
+  };
+}
+
+// API: Test Gemini API connectivity with configured server GEMINI_API_KEY & selected model
+app.post("/api/reading/test-connection", async (req, res) => {
+  try {
+    const requestedModel =
+      typeof req.body?.model === "string" && req.body.model.trim()
+        ? req.body.model.trim()
+        : "gemini-flash-latest";
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        ok: false,
+        error: "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或 .env 中添加有效的密钥后重试。",
+      });
+    }
+
+    const startedAt = Date.now();
+    const response = await ai.models.generateContent({
+      model: requestedModel,
+      contents: "Reply with OK only.",
+      config: buildThinkingAwareConfig(requestedModel, { maxOutputTokens: 2048 }),
+    });
+    const latencyMs = Date.now() - startedAt;
+    const replyText = (response.text ?? "").trim();
+    const finishReason = response.candidates?.[0]?.finishReason;
+
+    if (!replyText) {
+      return res.status(502).json({
+        ok: false,
+        error: finishReason
+          ? `模型「${requestedModel}」未返回有效文本（结束原因: ${finishReason}），请检查模型名称或配额。`
+          : `模型「${requestedModel}」返回空响应，请检查模型名称或稍后重试。`,
+      });
+    }
+
+    return res.json({
+      ok: true,
+      model: requestedModel,
+      latencyMs,
+      reply: replyText,
+    });
+  } catch (err: any) {
+    const { status, message } = formatGeminiError(err, "Gemini 连接测试失败，请检查服务端 GEMINI_API_KEY 或网络连通性。");
+    return res.status(status).json({ ok: false, error: message });
+  }
+});
+
+// API: Generate personalized CEFR A2 short story using Gemini Flash
+app.post("/api/reading/generate-story", async (req, res) => {
+  try {
+    const { username, model, activeStageId } = req.body || {};
+    const selectedModel =
+      typeof model === "string" && model.trim() ? model.trim() : "gemini-flash-latest";
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        error: "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或环境变量中配置后重试。",
+      });
+    }
+
+    const db = readDB();
+    const shared = readSharedDB();
+    const rawUser = username
+      ? normalizeUserRecord(db[String(username).trim()], String(username).trim())
+      : normalizeUserRecord({}, "guest");
+    const user = buildClientUserRecord(rawUser, shared, db);
+    const { targetWords, fallbackUsed, fallbackNotice } = selectRecentTargetWords(
+      user,
+      typeof activeStageId === "string" ? activeStageId : undefined
+    );
+
+    const prompt = `Write a fun, warm, and coherent short story in English (~150 words, split into 3 or 4 short paragraphs) at CEFR A2 level.
+You MUST naturally weave in as many of these target vocabulary words as possible (aim to use all of them):
+${targetWords.join(", ")}
+
+Requirements:
+1. Keep grammar clear and friendly for CEFR A2 English learners.
+2. Provide an engaging English title and its natural Chinese translation.
+3. For each paragraph, provide the English text and an accurate, natural Chinese translation.
+4. In usedWords, list every word from the provided target word list that appears in the story.`;
+
+    const response = await ai.models.generateContent({
+      model: selectedModel,
+      contents: prompt,
+      config: buildThinkingAwareConfig(selectedModel, {
+        maxOutputTokens: 8192,
+        systemInstruction:
+          "You are an expert ESL curriculum designer creating engaging CEFR A2 graded-reader stories with natural bilingual Chinese translations. Always return valid JSON matching the schema.",
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            title: { type: Type.STRING, description: "Story title in English" },
+            titleCn: { type: Type.STRING, description: "Chinese translation of the story title" },
+            paragraphs: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  en: { type: Type.STRING, description: "English paragraph" },
+                  zh: { type: Type.STRING, description: "Chinese translation of the paragraph" },
+                },
+                required: ["en", "zh"],
+              },
+            },
+            usedWords: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: "Target words included in the story",
+            },
+          },
+          required: ["title", "titleCn", "paragraphs", "usedWords"],
+        },
+      }),
+    });
+
+    const rawText = (response.text ?? "").trim();
+    if (!rawText) {
+      const finishReason = response.candidates?.[0]?.finishReason;
+      return res.status(502).json({
+        error: finishReason
+          ? `Gemini 未返回故事内容（结束原因: ${finishReason}），请重试或切换模型。`
+          : "Gemini 未返回故事内容，请重试。",
+      });
+    }
+
+    const parsed = JSON.parse(rawText);
+    res.json({
+      title: String(parsed.title || "A Short Story"),
+      titleCn: String(parsed.titleCn || ""),
+      paragraphs: Array.isArray(parsed.paragraphs) ? parsed.paragraphs : [],
+      targetWords,
+      usedWords: Array.isArray(parsed.usedWords) ? parsed.usedWords : targetWords,
+      fallbackUsed,
+      fallbackNotice,
+    });
+  } catch (err: any) {
+    console.error("Gemini story generation error:", err);
+    const { status, message } = formatGeminiError(err, "生成故事失败，请稍后重试。");
+    res.status(status).json({ error: message });
+  }
+});
+
+// API: Lookup contextual word phonetic & Chinese meaning (Gemini -> Local Wordbook -> Public Free Translation)
+app.post("/api/reading/lookup-word", async (req, res) => {
+  try {
+    const { word, sentence, username, model } = req.body || {};
+    if (!word || typeof word !== "string") {
+      return res.status(400).json({ error: "Word is required" });
+    }
+
+    const cleanWord = word.trim();
+    const cleanSentence = typeof sentence === "string" ? sentence.trim() : "";
+    const selectedModel =
+      typeof model === "string" && model.trim() ? model.trim() : "gemini-flash-latest";
+
+    const db = readDB();
+    const shared = readSharedDB();
+    const user = username
+      ? buildClientUserRecord(
+          normalizeUserRecord(db[String(username).trim()], String(username).trim()),
+          shared,
+          db
+        )
+      : buildClientUserRecord(normalizeUserRecord({}, "guest"), shared, db);
+    const localHit = lookupLocalVocabulary(cleanWord, user);
+
+    const ai = getGeminiClient();
+    let geminiWarning: string | undefined;
+
+    // 1. If Gemini API Key is configured, use Gemini for sentence-contextual Chinese meaning & POS
+    if (ai) {
+      try {
+        const prompt = `Analyze the English word "${cleanWord}" in the context of this sentence:
+"${cleanSentence || cleanWord}"
+
+Return JSON with:
+- baseForm: lemma / dictionary base form of "${cleanWord}"
+- phonetic: standard US IPA phonetic transcription (e.g. "/ˈæp.əl/")
+- meaning: concise part-of-speech + Chinese meaning specifically in this sentence context (e.g. "v. 经营；管理")
+- sentenceCn: natural Chinese translation of the sentence`;
+
+        const response = await ai.models.generateContent({
+          model: selectedModel,
+          contents: prompt,
+          config: buildThinkingAwareConfig(selectedModel, {
+            maxOutputTokens: 4096,
+            systemInstruction:
+              "You are a concise, accurate English-Chinese contextual dictionary. Return valid JSON matching the schema.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                baseForm: { type: Type.STRING, description: "Dictionary base form of the word" },
+                phonetic: { type: Type.STRING, description: "US IPA phonetic transcription" },
+                meaning: { type: Type.STRING, description: "Contextual Chinese meaning with POS" },
+                sentenceCn: { type: Type.STRING, description: "Chinese translation of the sentence" },
+              },
+              required: ["baseForm", "phonetic", "meaning", "sentenceCn"],
+            },
+          }),
+        });
+
+        const rawText = (response.text ?? "").trim();
+        if (rawText) {
+          const parsed = JSON.parse(rawText);
+          if (parsed.meaning) {
+            return res.json({
+              word: cleanWord,
+              baseForm: String(parsed.baseForm || cleanWord),
+              phonetic: String(parsed.phonetic || `/${cleanWord.toLowerCase()}/`),
+              meaning: String(parsed.meaning),
+              sentenceCn: String(parsed.sentenceCn || ""),
+              source: "gemini",
+            });
+          }
+        }
+      } catch (err: any) {
+        const formatted = formatGeminiError(err, "Gemini 查词请求失败");
+        console.warn("Gemini lookup fallback triggered:", formatted.message);
+        geminiWarning = formatted.message;
+      }
+    }
+
+    // 2. Local wordbook + free public dictionary/translation fallback (guarantees Chinese meaning!)
+    const baseQuery = localHit?.baseForm || cleanWord;
+    const [dictMeta, wordCnFallback, sentenceCnFallback] = await Promise.all([
+      fetchDictionaryMeta(baseQuery),
+      localHit ? Promise.resolve(localHit.meaning) : translateViaMyMemory(cleanWord),
+      cleanSentence && cleanSentence.toLowerCase() !== cleanWord.toLowerCase()
+        ? translateViaMyMemory(cleanSentence)
+        : Promise.resolve(""),
+    ]);
+
+    let finalMeaning = localHit?.meaning || wordCnFallback;
+    if (!localHit && finalMeaning && dictMeta.pos) {
+      finalMeaning = `${dictMeta.pos} ${finalMeaning}`;
+    }
+
+    return res.json({
+      word: cleanWord,
+      baseForm: localHit?.baseForm || cleanWord,
+      phonetic: localHit?.phonetic || dictMeta.phonetic || `/${cleanWord.toLowerCase()}/`,
+      meaning: finalMeaning || `${cleanWord}（暂未查到释义）`,
+      sentenceCn: sentenceCnFallback || "",
+      audioUrl: dictMeta.audioUrl || undefined,
+      source: localHit ? "local" : "public-api",
+      warning: geminiWarning,
+    });
+  } catch (err: any) {
+    console.error("Lookup-word fatal error:", err);
+    const { status, message } = formatGeminiError(err, "语境查词失败，请稍后重试。");
+    res.status(status).json({ error: message });
+  }
+});
+
+// Vite Middleware Integration
+async function setupVite() {
+  if (process.env.NODE_ENV !== "production") {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: "spa",
+    });
+    app.use(vite.middlewares);
+    console.log("Vite dev server middleware mounted.");
+  } else {
+    const distPath = path.join(process.cwd(), "dist");
+    app.use(express.static(distPath));
+    app.get("*", (req, res) => {
+      res.sendFile(path.join(distPath, "index.html"));
+    });
+    console.log("Serving compiled static production files from /dist.");
+  }
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`Server is running at http://0.0.0.0:${PORT}`);
+  });
+}
+
+setupVite();

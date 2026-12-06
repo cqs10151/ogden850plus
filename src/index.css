@@ -1,0 +1,25 @@
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Lora:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500&family=JetBrains+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
+  --font-serif: "Lora", Georgia, serif;
+  --font-display: "Lora", serif;
+  --font-mono: "JetBrains Mono", monospace;
+
+  --color-natural-bg: #fdfcf8;
+  --color-natural-text: #3d423a;
+  --color-natural-primary: #8a9a5b;
+  --color-natural-dark: #4a5a2a;
+  --color-natural-muted: #7d7968;
+  --color-natural-border: #e6e2d3;
+  --color-natural-light: #f0ede4;
+  --color-natural-coral: #e07a5f;
+  --color-natural-card: #ffffff;
+}
+
+body {
+  font-family: var(--font-sans);
+  background-color: var(--color-natural-bg);
+  color: var(--color-natural-text);
+}
