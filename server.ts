@@ -1,5 +1,6 @@
 import "dotenv/config";
 import express from "express";
+import http from "http";
 import path from "path";
 import fs from "fs";
 import { createServer as createViteServer } from "vite";
@@ -29,10 +30,56 @@ function getGeminiClient() {
   });
 }
 
+function getDeepSeekApiKey(): string | null {
+  const apiKey = (process.env.DEEPSEEK_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_DEEPSEEK_API_KEY") {
+    return null;
+  }
+  return apiKey;
+}
+
+function getEngineStatus() {
+  return {
+    geminiConfigured: Boolean(getGeminiClient()),
+    deepseekConfigured: Boolean(getDeepSeekApiKey()),
+  };
+}
+
+function isDeepSeekModel(modelName: string): boolean {
+  return /^deepseek/i.test(modelName.trim());
+}
+
+function extractJsonObject<T = any>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const withoutFence = trimmed
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(withoutFence) as T;
+  } catch {
+    const firstBrace = withoutFence.indexOf("{");
+    const lastBrace = withoutFence.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      const sliced = withoutFence.slice(firstBrace, lastBrace + 1);
+      return JSON.parse(sliced) as T;
+    }
+    throw new Error("AI 返回的 JSON 格式无法解析，请重试。");
+  }
+}
+
 function formatGeminiError(err: any, fallbackMsg: string): { status: number; message: string } {
   const rawStatus = typeof err?.status === "number" ? err.status : 500;
   const rawMsg = String(err?.message || "").trim();
   const causeMsg = String(err?.cause?.message || err?.cause?.code || "").trim();
+
+  if (err?.name === "AbortError" || /timeout|aborted|超时/i.test(rawMsg)) {
+    return {
+      status: 504,
+      message: rawMsg || "AI 模型响应超时",
+    };
+  }
 
   // Extract readable nested JSON error even if prefixed by SDK text
   const jsonStart = rawMsg.indexOf("{");
@@ -46,7 +93,7 @@ function formatGeminiError(err: any, fallbackMsg: string): { status: number; mes
         const statusPart = nestedStatusText ? `${nestedCode} ${nestedStatusText}` : `${nestedCode}`;
         return {
           status: nestedCode >= 400 && nestedCode < 600 ? nestedCode : 500,
-          message: `Gemini API 错误 (${statusPart}): ${nestedMsg}`,
+          message: `AI 服务错误 (${statusPart}): ${nestedMsg}`,
         };
       }
     } catch {
@@ -1453,65 +1500,345 @@ function buildThinkingAwareConfig(modelName: string, baseConfig: Record<string, 
   };
 }
 
-// API: Test Gemini API connectivity with configured server GEMINI_API_KEY & selected model
+async function callGeminiWithTimeout(
+  ai: GoogleGenAI,
+  model: string,
+  contents: string,
+  baseConfig: Record<string, any>,
+  timeoutMs: number
+) {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      const timeoutErr: any = new Error(
+        `Gemini 模型 (${model}) 响应超时 (>${Math.round(timeoutMs / 1000)}秒)`
+      );
+      timeoutErr.status = 504;
+      timeoutErr.name = "AbortError";
+      reject(timeoutErr);
+    }, timeoutMs);
+  });
+
+  try {
+    const requestPromise = ai.models.generateContent({
+      model,
+      contents,
+      config: buildThinkingAwareConfig(model, {
+        ...baseConfig,
+        abortSignal: controller.signal,
+      }),
+    });
+    return await Promise.race([requestPromise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function callDeepSeekWithTimeout({
+  systemPrompt,
+  userPrompt,
+  jsonMode = false,
+  disableThinking = true,
+  maxTokens = 4096,
+  timeoutMs = 8000,
+}: {
+  systemPrompt?: string;
+  userPrompt: string;
+  jsonMode?: boolean;
+  disableThinking?: boolean;
+  maxTokens?: number;
+  timeoutMs?: number;
+}): Promise<string> {
+  const apiKey = getDeepSeekApiKey();
+  if (!apiKey) {
+    const err: any = new Error("服务端未配置 DEEPSEEK_API_KEY");
+    err.status = 503;
+    throw err;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const messages: Array<{ role: "system" | "user"; content: string }> = [];
+    if (systemPrompt) {
+      messages.push({ role: "system", content: systemPrompt });
+    }
+    messages.push({ role: "user", content: userPrompt });
+
+    const body: Record<string, any> = {
+      model: "deepseek-flash",
+      messages,
+      max_tokens: maxTokens,
+    };
+
+    if (disableThinking) {
+      body.thinking = { type: "disabled" };
+    }
+    if (jsonMode) {
+      body.response_format = { type: "json_object" };
+    }
+
+    const resp = await fetch("https://api.deepseek.com/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    const rawBody = await resp.text();
+    let parsedBody: any = null;
+    try {
+      parsedBody = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      parsedBody = null;
+    }
+
+    if (!resp.ok) {
+      const apiErrMsg = parsedBody?.error?.message || rawBody.slice(0, 200) || resp.statusText;
+      const err: any = new Error(`DeepSeek API 错误 (${resp.status}): ${apiErrMsg}`);
+      err.status = resp.status;
+      throw err;
+    }
+
+    const content = String(parsedBody?.choices?.[0]?.message?.content || "").trim();
+    if (!content) {
+      const err: any = new Error("DeepSeek deepseek-flash 返回空响应");
+      err.status = 502;
+      throw err;
+    }
+    return content;
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      const timeoutErr: any = new Error(
+        `DeepSeek deepseek-flash 响应超时 (>${Math.round(timeoutMs / 1000)}秒)`
+      );
+      timeoutErr.status = 504;
+      timeoutErr.name = "AbortError";
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runAiWithDualEngine<T>({
+  preferredModel,
+  timeoutMs,
+  allowCrossEngineWhenKeyMissing = true,
+  runGemini,
+  runDeepSeek,
+}: {
+  preferredModel: string;
+  timeoutMs: number;
+  allowCrossEngineWhenKeyMissing?: boolean;
+  runGemini: (model: string, timeoutMs: number) => Promise<T>;
+  runDeepSeek: (timeoutMs: number) => Promise<T>;
+}): Promise<{
+  result: T;
+  modelUsed: string;
+  engine: "gemini" | "deepseek";
+  fallbackUsed: boolean;
+  primaryError?: string;
+  latencyMs: number;
+}> {
+  const cleanModel = preferredModel.trim() || "gemini-flash-latest";
+  const ai = getGeminiClient();
+  const hasDeepSeek = Boolean(getDeepSeekApiKey());
+
+  if (!ai && !hasDeepSeek) {
+    const err: any = new Error(
+      "服务端未配置 GEMINI_API_KEY 或 DEEPSEEK_API_KEY，请在 Settings > Secrets 或 .env 中添加密钥后重试。"
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  if (isDeepSeekModel(cleanModel)) {
+    if (!hasDeepSeek) {
+      if (allowCrossEngineWhenKeyMissing && ai) {
+        const started = Date.now();
+        const result = await runGemini("gemini-flash-latest", timeoutMs);
+        return {
+          result,
+          modelUsed: "gemini-flash-latest",
+          engine: "gemini",
+          fallbackUsed: true,
+          primaryError: "服务端未配置 DEEPSEEK_API_KEY，已切换至 gemini-flash-latest",
+          latencyMs: Date.now() - started,
+        };
+      }
+      const err: any = new Error(
+        "服务端未配置 DEEPSEEK_API_KEY，请在 Settings > Secrets 或 .env 中配置后重试。"
+      );
+      err.status = 503;
+      throw err;
+    }
+
+    const started = Date.now();
+    try {
+      const result = await runDeepSeek(timeoutMs);
+      return {
+        result,
+        modelUsed: "deepseek-flash",
+        engine: "deepseek",
+        fallbackUsed: false,
+        latencyMs: Date.now() - started,
+      };
+    } catch (dsErr: any) {
+      const primaryFormatted = formatGeminiError(dsErr, "DeepSeek 请求失败");
+      if (ai) {
+        const fbStarted = Date.now();
+        const result = await runGemini("gemini-flash-latest", timeoutMs);
+        return {
+          result,
+          modelUsed: "gemini-flash-latest",
+          engine: "gemini",
+          fallbackUsed: true,
+          primaryError: primaryFormatted.message,
+          latencyMs: Date.now() - fbStarted,
+        };
+      }
+      throw dsErr;
+    }
+  }
+
+  // Primary: Gemini model
+  if (!ai) {
+    if (allowCrossEngineWhenKeyMissing && hasDeepSeek) {
+      const started = Date.now();
+      const result = await runDeepSeek(timeoutMs);
+      return {
+        result,
+        modelUsed: "deepseek-flash",
+        engine: "deepseek",
+        fallbackUsed: true,
+        primaryError: "服务端未配置 GEMINI_API_KEY，已自动使用 deepseek-flash",
+        latencyMs: Date.now() - started,
+      };
+    }
+    const err: any = new Error(
+      "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或 .env 中配置后重试。"
+    );
+    err.status = 503;
+    throw err;
+  }
+
+  const started = Date.now();
+  try {
+    const result = await runGemini(cleanModel, timeoutMs);
+    return {
+      result,
+      modelUsed: cleanModel,
+      engine: "gemini",
+      fallbackUsed: false,
+      latencyMs: Date.now() - started,
+    };
+  } catch (gemErr: any) {
+    const primaryFormatted = formatGeminiError(gemErr, "Gemini 请求失败");
+    if (hasDeepSeek) {
+      console.warn(
+        `Gemini primary failed/timed out (${primaryFormatted.message}), failing over to deepseek-flash`
+      );
+      const fbStarted = Date.now();
+      const result = await runDeepSeek(timeoutMs);
+      return {
+        result,
+        modelUsed: "deepseek-flash",
+        engine: "deepseek",
+        fallbackUsed: true,
+        primaryError: primaryFormatted.message,
+        latencyMs: Date.now() - fbStarted,
+      };
+    }
+    throw gemErr;
+  }
+}
+
+// API: Inspect configured server AI engines (boolean status only, never exposes keys)
+app.get("/api/reading/engine-status", (_req, res) => {
+  res.json(getEngineStatus());
+});
+
+// API: Test AI engine connectivity (8s timeout + automatic failover to deepseek-flash)
 app.post("/api/reading/test-connection", async (req, res) => {
+  const engines = getEngineStatus();
   try {
     const requestedModel =
       typeof req.body?.model === "string" && req.body.model.trim()
         ? req.body.model.trim()
         : "gemini-flash-latest";
 
-    const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        ok: false,
-        error: "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或 .env 中添加有效的密钥后重试。",
-      });
-    }
-
-    const startedAt = Date.now();
-    const response = await ai.models.generateContent({
-      model: requestedModel,
-      contents: "Reply with OK only.",
-      config: buildThinkingAwareConfig(requestedModel, { maxOutputTokens: 2048 }),
+    const routed = await runAiWithDualEngine<string>({
+      preferredModel: requestedModel,
+      timeoutMs: 8000,
+      allowCrossEngineWhenKeyMissing: false,
+      runGemini: async (modelName, timeoutMs) => {
+        const ai = getGeminiClient()!;
+        const response = await callGeminiWithTimeout(
+          ai,
+          modelName,
+          "Reply with OK only.",
+          { maxOutputTokens: 1024 },
+          timeoutMs
+        );
+        const replyText = (response.text ?? "").trim();
+        if (!replyText) {
+          const finishReason = response.candidates?.[0]?.finishReason;
+          const err: any = new Error(
+            finishReason
+              ? `模型「${modelName}」未返回有效文本（结束原因: ${finishReason}）`
+              : `模型「${modelName}」返回空响应`
+          );
+          err.status = 502;
+          throw err;
+        }
+        return replyText;
+      },
+      runDeepSeek: async (timeoutMs) => {
+        return callDeepSeekWithTimeout({
+          userPrompt: "Reply with OK only.",
+          jsonMode: false,
+          disableThinking: true,
+          maxTokens: 64,
+          timeoutMs,
+        });
+      },
     });
-    const latencyMs = Date.now() - startedAt;
-    const replyText = (response.text ?? "").trim();
-    const finishReason = response.candidates?.[0]?.finishReason;
-
-    if (!replyText) {
-      return res.status(502).json({
-        ok: false,
-        error: finishReason
-          ? `模型「${requestedModel}」未返回有效文本（结束原因: ${finishReason}），请检查模型名称或配额。`
-          : `模型「${requestedModel}」返回空响应，请检查模型名称或稍后重试。`,
-      });
-    }
 
     return res.json({
       ok: true,
-      model: requestedModel,
-      latencyMs,
-      reply: replyText,
+      model: routed.modelUsed,
+      requestedModel,
+      engine: routed.engine,
+      fallbackUsed: routed.fallbackUsed,
+      primaryError: routed.primaryError,
+      latencyMs: routed.latencyMs,
+      reply: routed.result,
+      engines,
     });
   } catch (err: any) {
-    const { status, message } = formatGeminiError(err, "Gemini 连接测试失败，请检查服务端 GEMINI_API_KEY 或网络连通性。");
-    return res.status(status).json({ ok: false, error: message });
+    const { status, message } = formatGeminiError(
+      err,
+      "AI 连接测试失败，请检查服务端 GEMINI_API_KEY / DEEPSEEK_API_KEY 或网络连通性。"
+    );
+    return res.status(status).json({ ok: false, error: message, engines });
   }
 });
 
-// API: Generate personalized CEFR A2 short story using Gemini Flash
+// API: Generate personalized CEFR A2 short story (18s timeout + automatic failover to deepseek-flash)
 app.post("/api/reading/generate-story", async (req, res) => {
   try {
     const { username, model, activeStageId } = req.body || {};
     const selectedModel =
       typeof model === "string" && model.trim() ? model.trim() : "gemini-flash-latest";
-    const ai = getGeminiClient();
-    if (!ai) {
-      return res.status(503).json({
-        error: "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或环境变量中配置后重试。",
-      });
-    }
 
     const db = readDB();
     const shared = readSharedDB();
@@ -1532,71 +1859,312 @@ Requirements:
 1. Keep grammar clear and friendly for CEFR A2 English learners.
 2. Provide an engaging English title and its natural Chinese translation.
 3. For each paragraph, provide the English text and an accurate, natural Chinese translation.
-4. In usedWords, list every word from the provided target word list that appears in the story.`;
+4. In usedWords, list every word from the provided target word list that appears in the story.
+Return strict JSON with keys: title, titleCn, paragraphs (array of { en, zh }), usedWords (string[]).`;
 
-    const response = await ai.models.generateContent({
-      model: selectedModel,
-      contents: prompt,
-      config: buildThinkingAwareConfig(selectedModel, {
-        maxOutputTokens: 8192,
-        systemInstruction:
-          "You are an expert ESL curriculum designer creating engaging CEFR A2 graded-reader stories with natural bilingual Chinese translations. Always return valid JSON matching the schema.",
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            title: { type: Type.STRING, description: "Story title in English" },
-            titleCn: { type: Type.STRING, description: "Chinese translation of the story title" },
-            paragraphs: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  en: { type: Type.STRING, description: "English paragraph" },
-                  zh: { type: Type.STRING, description: "Chinese translation of the paragraph" },
+    const systemInstruction =
+      "You are an expert ESL curriculum designer creating engaging CEFR A2 graded-reader stories with natural bilingual Chinese translations. Always return valid JSON only.";
+
+    const routed = await runAiWithDualEngine<{
+      title: string;
+      titleCn: string;
+      paragraphs: Array<{ en: string; zh: string }>;
+      usedWords: string[];
+    }>({
+      preferredModel: selectedModel,
+      timeoutMs: 18000,
+      allowCrossEngineWhenKeyMissing: true,
+      runGemini: async (modelName, timeoutMs) => {
+        const ai = getGeminiClient()!;
+        const response = await callGeminiWithTimeout(
+          ai,
+          modelName,
+          prompt,
+          {
+            maxOutputTokens: 8192,
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                title: { type: Type.STRING, description: "Story title in English" },
+                titleCn: { type: Type.STRING, description: "Chinese translation of the story title" },
+                paragraphs: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      en: { type: Type.STRING, description: "English paragraph" },
+                      zh: { type: Type.STRING, description: "Chinese translation of the paragraph" },
+                    },
+                    required: ["en", "zh"],
+                  },
                 },
-                required: ["en", "zh"],
+                usedWords: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "Target words included in the story",
+                },
               },
-            },
-            usedWords: {
-              type: Type.ARRAY,
-              items: { type: Type.STRING },
-              description: "Target words included in the story",
+              required: ["title", "titleCn", "paragraphs", "usedWords"],
             },
           },
-          required: ["title", "titleCn", "paragraphs", "usedWords"],
-        },
-      }),
+          timeoutMs
+        );
+
+        const rawText = (response.text ?? "").trim();
+        if (!rawText) {
+          const finishReason = response.candidates?.[0]?.finishReason;
+          const err: any = new Error(
+            finishReason
+              ? `Gemini 未返回故事内容（结束原因: ${finishReason}）`
+              : "Gemini 未返回故事内容"
+          );
+          err.status = 502;
+          throw err;
+        }
+        return extractJsonObject(rawText);
+      },
+      runDeepSeek: async (timeoutMs) => {
+        const rawText = await callDeepSeekWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          disableThinking: true,
+          maxTokens: 4096,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
     });
 
-    const rawText = (response.text ?? "").trim();
-    if (!rawText) {
-      const finishReason = response.candidates?.[0]?.finishReason;
-      return res.status(502).json({
-        error: finishReason
-          ? `Gemini 未返回故事内容（结束原因: ${finishReason}），请重试或切换模型。`
-          : "Gemini 未返回故事内容，请重试。",
-      });
-    }
-
-    const parsed = JSON.parse(rawText);
+    const parsed = routed.result;
     res.json({
-      title: String(parsed.title || "A Short Story"),
-      titleCn: String(parsed.titleCn || ""),
-      paragraphs: Array.isArray(parsed.paragraphs) ? parsed.paragraphs : [],
+      title: String(parsed?.title || "A Short Story"),
+      titleCn: String(parsed?.titleCn || ""),
+      paragraphs: Array.isArray(parsed?.paragraphs)
+        ? parsed.paragraphs
+            .filter((p: any) => p && typeof p.en === "string")
+            .map((p: any) => ({ en: String(p.en), zh: String(p.zh || "") }))
+        : [],
       targetWords,
-      usedWords: Array.isArray(parsed.usedWords) ? parsed.usedWords : targetWords,
+      usedWords: Array.isArray(parsed?.usedWords) ? parsed.usedWords.map(String) : targetWords,
       fallbackUsed,
       fallbackNotice,
+      modelUsed: routed.modelUsed,
+      engine: routed.engine,
+      aiFallbackUsed: routed.fallbackUsed,
+      latencyMs: routed.latencyMs,
     });
   } catch (err: any) {
-    console.error("Gemini story generation error:", err);
+    console.error("Story generation error:", err);
     const { status, message } = formatGeminiError(err, "生成故事失败，请稍后重试。");
     res.status(status).json({ error: message });
   }
 });
 
-// API: Lookup contextual word phonetic & Chinese meaning (Gemini -> Local Wordbook -> Public Free Translation)
+// API: Translate & cache Chinese translation for custom articles (18s timeout + dual-engine failover)
+app.post("/api/reading/translate-article", async (req, res) => {
+  try {
+    const { username, articleId, title, paragraphs, model } = req.body || {};
+    if (!Array.isArray(paragraphs) || paragraphs.length === 0) {
+      return res.status(400).json({ error: "缺少需要翻译的段落内容" });
+    }
+
+    const trimmedUsername = typeof username === "string" && username.trim() ? username.trim() : "";
+    const selectedModel =
+      typeof model === "string" && model.trim() ? model.trim() : "gemini-flash-latest";
+
+    const db = readDB();
+    const shared = readSharedDB();
+    const user = trimmedUsername ? normalizeUserRecord(db[trimmedUsername], trimmedUsername) : null;
+
+    // 1. Check server-side cached translation first (globalArticles or user's private customArticles)
+    const cleanId = typeof articleId === "string" ? articleId.trim() : "";
+    let storedGlobalIdx = cleanId ? shared.globalArticles.findIndex((a) => a.id === cleanId) : -1;
+    let storedPrivIdx =
+      cleanId && user ? user.customArticles.findIndex((a: any) => a.id === cleanId) : -1;
+
+    const existingStored =
+      storedGlobalIdx !== -1
+        ? shared.globalArticles[storedGlobalIdx]
+        : storedPrivIdx !== -1 && user
+        ? user.customArticles[storedPrivIdx]
+        : null;
+
+    const inputParagraphs: Array<{ en: string; zh: string }> = paragraphs
+      .filter((p: any) => p && typeof p.en === "string" && p.en.trim() !== "")
+      .map((p: any) => ({ en: String(p.en), zh: typeof p.zh === "string" ? p.zh.trim() : "" }));
+
+    if (inputParagraphs.length === 0) {
+      return res.status(400).json({ error: "文章正文为空，无法翻译" });
+    }
+
+    if (
+      existingStored &&
+      Array.isArray(existingStored.paragraphs) &&
+      existingStored.paragraphs.length === inputParagraphs.length &&
+      existingStored.paragraphs.every((p: any) => !p?.en?.trim() || (typeof p?.zh === "string" && p.zh.trim() !== ""))
+    ) {
+      return res.json({
+        titleCn: typeof existingStored.titleCn === "string" ? existingStored.titleCn : "",
+        paragraphs: existingStored.paragraphs,
+        cached: true,
+        modelUsed: "cache",
+        aiFallbackUsed: false,
+        latencyMs: 0,
+      });
+    }
+
+    const cleanTitle = typeof title === "string" ? title.trim() : "";
+    const prompt = `Translate the following English article title and paragraphs into natural, accurate, fluent Simplified Chinese.
+Keep exact paragraph alignment: return exactly ${inputParagraphs.length} items in "translations" in the exact same order.
+
+Title: ${JSON.stringify(cleanTitle || "Untitled")}
+Paragraphs:
+${inputParagraphs.map((p, idx) => `${idx + 1}. ${p.en}`).join("\n\n")}
+
+Return strict JSON only with format:
+{
+  "titleCn": "Chinese translation of title",
+  "translations": ["Chinese paragraph 1", "Chinese paragraph 2", ...]
+}`;
+
+    const systemInstruction =
+      "You are an expert English-to-Simplified-Chinese literary and news translator. Preserve exact paragraph alignment and return valid JSON only.";
+
+    const routed = await runAiWithDualEngine<{ titleCn?: string; translations?: string[] }>({
+      preferredModel: selectedModel,
+      timeoutMs: 18000,
+      allowCrossEngineWhenKeyMissing: true,
+      runGemini: async (modelName, timeoutMs) => {
+        const ai = getGeminiClient()!;
+        const response = await callGeminiWithTimeout(
+          ai,
+          modelName,
+          prompt,
+          {
+            maxOutputTokens: 8192,
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                titleCn: { type: Type.STRING, description: "Chinese translation of the title" },
+                translations: {
+                  type: Type.ARRAY,
+                  items: { type: Type.STRING },
+                  description: "Chinese translations aligned 1-to-1 with input paragraphs",
+                },
+              },
+              required: ["titleCn", "translations"],
+            },
+          },
+          timeoutMs
+        );
+        const rawText = (response.text ?? "").trim();
+        if (!rawText) {
+          const finishReason = response.candidates?.[0]?.finishReason;
+          const err: any = new Error(
+            finishReason
+              ? `Gemini 未返回译文内容（结束原因: ${finishReason}）`
+              : "Gemini 未返回译文内容"
+          );
+          err.status = 502;
+          throw err;
+        }
+        return extractJsonObject(rawText);
+      },
+      runDeepSeek: async (timeoutMs) => {
+        const rawText = await callDeepSeekWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          disableThinking: true,
+          maxTokens: 4096,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
+    });
+
+    const rawTranslations = Array.isArray(routed.result?.translations)
+      ? routed.result.translations
+      : [];
+    const titleCn = typeof routed.result?.titleCn === "string" ? routed.result.titleCn.trim() : "";
+
+    const updatedParagraphs = inputParagraphs.map((p, idx) => ({
+      en: p.en,
+      zh:
+        typeof rawTranslations[idx] === "string" && rawTranslations[idx].trim()
+          ? rawTranslations[idx].trim()
+          : p.zh || "",
+    }));
+
+    const hasAnyTranslation = updatedParagraphs.some((p) => p.zh.trim() !== "");
+    if (!hasAnyTranslation) {
+      return res.status(502).json({ error: "AI 未返回有效段落译文，请重试。" });
+    }
+
+    // Persist translation cache to globalArticles / private customArticles / readingHistory
+    if (cleanId) {
+      if (storedGlobalIdx !== -1) {
+        shared.globalArticles[storedGlobalIdx] = {
+          ...shared.globalArticles[storedGlobalIdx],
+          titleCn: titleCn || shared.globalArticles[storedGlobalIdx].titleCn,
+          paragraphs: updatedParagraphs,
+        };
+        writeSharedDB(shared);
+      } else if (storedPrivIdx !== -1 && user) {
+        user.customArticles[storedPrivIdx] = {
+          ...user.customArticles[storedPrivIdx],
+          titleCn: titleCn || user.customArticles[storedPrivIdx].titleCn,
+          paragraphs: updatedParagraphs,
+        };
+      }
+
+      if (user && Array.isArray(user.readingHistory)) {
+        let histUpdated = false;
+        user.readingHistory = user.readingHistory.map((r: any) => {
+          if (r && r.id === cleanId) {
+            histUpdated = true;
+            return {
+              ...r,
+              titleCn: titleCn || r.titleCn,
+              paragraphs: updatedParagraphs,
+            };
+          }
+          return r;
+        });
+        if (histUpdated || storedPrivIdx !== -1) {
+          db[trimmedUsername] = user;
+          writeDB(db);
+        }
+      } else if (storedPrivIdx !== -1 && user) {
+        db[trimmedUsername] = user;
+        writeDB(db);
+      }
+    }
+
+    return res.json({
+      titleCn,
+      paragraphs: updatedParagraphs,
+      cached: false,
+      modelUsed: routed.modelUsed,
+      engine: routed.engine,
+      aiFallbackUsed: routed.fallbackUsed,
+      latencyMs: routed.latencyMs,
+      engines: getEngineStatus(),
+      user: user ? buildClientUserRecord(user, shared, db) : undefined,
+    });
+  } catch (err: any) {
+    console.error("Article translation error:", err);
+    const { status, message } = formatGeminiError(err, "文章 AI 翻译失败，请稍后重试。");
+    return res.status(status).json({ error: message });
+  }
+});
+
+// API: Lookup contextual word phonetic & Chinese meaning (Dual-Engine 8s timeout -> Local Wordbook -> Public Free Translation)
 app.post("/api/reading/lookup-word", async (req, res) => {
   try {
     const { word, sentence, username, model } = req.body || {};
@@ -1620,60 +2188,95 @@ app.post("/api/reading/lookup-word", async (req, res) => {
       : buildClientUserRecord(normalizeUserRecord({}, "guest"), shared, db);
     const localHit = lookupLocalVocabulary(cleanWord, user);
 
-    const ai = getGeminiClient();
-    let geminiWarning: string | undefined;
+    let aiWarning: string | undefined;
+    const engines = getEngineStatus();
 
-    // 1. If Gemini API Key is configured, use Gemini for sentence-contextual Chinese meaning & POS
-    if (ai) {
-      try {
-        const prompt = `Analyze the English word "${cleanWord}" in the context of this sentence:
+    // 1. If Gemini or DeepSeek API Key is configured, use Dual-Engine AI (8s strict timeout + automatic failover)
+    if (engines.geminiConfigured || engines.deepseekConfigured) {
+      const prompt = `Analyze the English word "${cleanWord}" in the context of this sentence:
 "${cleanSentence || cleanWord}"
 
-Return JSON with:
+Return strict JSON with keys:
 - baseForm: lemma / dictionary base form of "${cleanWord}"
 - phonetic: standard US IPA phonetic transcription (e.g. "/ˈæp.əl/")
 - meaning: concise part-of-speech + Chinese meaning specifically in this sentence context (e.g. "v. 经营；管理")
 - sentenceCn: natural Chinese translation of the sentence`;
 
-        const response = await ai.models.generateContent({
-          model: selectedModel,
-          contents: prompt,
-          config: buildThinkingAwareConfig(selectedModel, {
-            maxOutputTokens: 4096,
-            systemInstruction:
-              "You are a concise, accurate English-Chinese contextual dictionary. Return valid JSON matching the schema.",
-            responseMimeType: "application/json",
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                baseForm: { type: Type.STRING, description: "Dictionary base form of the word" },
-                phonetic: { type: Type.STRING, description: "US IPA phonetic transcription" },
-                meaning: { type: Type.STRING, description: "Contextual Chinese meaning with POS" },
-                sentenceCn: { type: Type.STRING, description: "Chinese translation of the sentence" },
+      const systemInstruction =
+        "You are a concise, accurate English-Chinese contextual dictionary. Always return valid JSON only.";
+
+      try {
+        const routed = await runAiWithDualEngine<{
+          baseForm?: string;
+          phonetic?: string;
+          meaning?: string;
+          sentenceCn?: string;
+        }>({
+          preferredModel: selectedModel,
+          timeoutMs: 8000,
+          allowCrossEngineWhenKeyMissing: true,
+          runGemini: async (modelName, timeoutMs) => {
+            const ai = getGeminiClient()!;
+            const response = await callGeminiWithTimeout(
+              ai,
+              modelName,
+              prompt,
+              {
+                maxOutputTokens: 2048,
+                systemInstruction,
+                responseMimeType: "application/json",
+                responseSchema: {
+                  type: Type.OBJECT,
+                  properties: {
+                    baseForm: { type: Type.STRING, description: "Dictionary base form of the word" },
+                    phonetic: { type: Type.STRING, description: "US IPA phonetic transcription" },
+                    meaning: { type: Type.STRING, description: "Contextual Chinese meaning with POS" },
+                    sentenceCn: { type: Type.STRING, description: "Chinese translation of the sentence" },
+                  },
+                  required: ["baseForm", "phonetic", "meaning", "sentenceCn"],
+                },
               },
-              required: ["baseForm", "phonetic", "meaning", "sentenceCn"],
-            },
-          }),
+              timeoutMs
+            );
+            const rawText = (response.text ?? "").trim();
+            if (!rawText) {
+              const err: any = new Error("Gemini 返回空词典结果");
+              err.status = 502;
+              throw err;
+            }
+            return extractJsonObject(rawText);
+          },
+          runDeepSeek: async (timeoutMs) => {
+            const rawText = await callDeepSeekWithTimeout({
+              systemPrompt: systemInstruction,
+              userPrompt: prompt,
+              jsonMode: true,
+              disableThinking: true,
+              maxTokens: 1024,
+              timeoutMs,
+            });
+            return extractJsonObject(rawText);
+          },
         });
 
-        const rawText = (response.text ?? "").trim();
-        if (rawText) {
-          const parsed = JSON.parse(rawText);
-          if (parsed.meaning) {
-            return res.json({
-              word: cleanWord,
-              baseForm: String(parsed.baseForm || cleanWord),
-              phonetic: String(parsed.phonetic || `/${cleanWord.toLowerCase()}/`),
-              meaning: String(parsed.meaning),
-              sentenceCn: String(parsed.sentenceCn || ""),
-              source: "gemini",
-            });
-          }
+        const parsed = routed.result;
+        if (parsed?.meaning) {
+          return res.json({
+            word: cleanWord,
+            baseForm: String(parsed.baseForm || cleanWord),
+            phonetic: String(parsed.phonetic || localHit?.phonetic || `/${cleanWord.toLowerCase()}/`),
+            meaning: String(parsed.meaning),
+            sentenceCn: String(parsed.sentenceCn || ""),
+            source: routed.engine === "deepseek" ? "deepseek-flash" : "gemini",
+            modelUsed: routed.modelUsed,
+            aiFallbackUsed: routed.fallbackUsed,
+            latencyMs: routed.latencyMs,
+          });
         }
       } catch (err: any) {
-        const formatted = formatGeminiError(err, "Gemini 查词请求失败");
-        console.warn("Gemini lookup fallback triggered:", formatted.message);
-        geminiWarning = formatted.message;
+        const formatted = formatGeminiError(err, "AI 查词请求失败");
+        console.warn("AI lookup fallback triggered:", formatted.message);
+        aiWarning = formatted.message;
       }
     }
 
@@ -1700,7 +2303,7 @@ Return JSON with:
       sentenceCn: sentenceCnFallback || "",
       audioUrl: dictMeta.audioUrl || undefined,
       source: localHit ? "local" : "public-api",
-      warning: geminiWarning,
+      warning: aiWarning,
     });
   } catch (err: any) {
     console.error("Lookup-word fatal error:", err);
@@ -1711,9 +2314,11 @@ Return JSON with:
 
 // Vite Middleware Integration
 async function setupVite() {
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: { server: httpServer } },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -1727,7 +2332,7 @@ async function setupVite() {
     console.log("Serving compiled static production files from /dist.");
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`Server is running at http://0.0.0.0:${PORT}`);
   });
 }

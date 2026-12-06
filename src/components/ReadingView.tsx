@@ -25,7 +25,14 @@ import {
   Lock,
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
-import { ReadingArticle, ReadingRecord, ShareScope, StoryParagraph } from '../types';
+import {
+  CustomStage,
+  ReadingArticle,
+  ReadingRecord,
+  ShareScope,
+  StoryParagraph,
+  Word,
+} from '../types';
 import { WORDS } from '../data/words';
 import { BUILTIN_STORIES } from '../data/builtinStories';
 import { speak, fetchWordDetails } from '../utils/audio';
@@ -47,6 +54,8 @@ interface ReadingViewProps {
   readingHistory: ReadingRecord[];
   customArticles: ReadingArticle[];
   savedAiStories: ReadingArticle[];
+  customStages: CustomStage[];
+  readingWords: Word[];
   onCompleteReading: (article: ReadingArticle) => void;
   onAddWordToFSRS: (payload: AddReadingWordPayload) => boolean; // returns true when added
   onSaveCustomArticle: (article: ReadingArticle) => void;
@@ -56,6 +65,12 @@ interface ReadingViewProps {
   onDeleteAiStory: (articleId: string) => void;
   onToggleAiStoryScope: (storyId: string, scope: ShareScope) => void;
   onDeleteReadingHistory?: (recordId: string, date: string) => void;
+  onApplyTranslatedArticle: (payload: {
+    articleId: string;
+    titleCn: string;
+    paragraphs: StoryParagraph[];
+    serverUser?: any;
+  }) => void;
 }
 
 interface WordLookupState {
@@ -69,7 +84,9 @@ interface WordLookupState {
   loading: boolean;
   error?: string;
   warning?: string;
-  source?: 'gemini' | 'local' | 'public-api';
+  source?: 'gemini' | 'deepseek-flash' | 'local' | 'public-api';
+  modelUsed?: string;
+  aiFallbackUsed?: boolean;
   added: boolean;
 }
 
@@ -165,11 +182,9 @@ function getWordCandidates(word: string): string[] {
   return Array.from(new Set(candidates));
 }
 
-const CLIENT_WORD_MAP = new Map(WORDS.map((w) => [w.word.trim().toLowerCase(), w]));
-
-function lookupClientOgdenWord(word: string) {
+function lookupWordFromMap(word: string, wordMap: Map<string, Word>) {
   for (const cand of getWordCandidates(word)) {
-    const hit = CLIENT_WORD_MAP.get(cand);
+    const hit = wordMap.get(cand);
     if (hit) {
       return {
         baseForm: hit.word,
@@ -222,6 +237,8 @@ export default function ReadingView({
   readingHistory,
   customArticles,
   savedAiStories,
+  customStages,
+  readingWords,
   onCompleteReading,
   onAddWordToFSRS,
   onSaveCustomArticle,
@@ -231,12 +248,15 @@ export default function ReadingView({
   onDeleteAiStory,
   onToggleAiStoryScope,
   onDeleteReadingHistory,
+  onApplyTranslatedArticle,
 }: ReadingViewProps) {
   const [subMode, setSubMode] = useState<'ai-story' | 'custom'>('ai-story');
   const [activeArticle, setActiveArticle] = useState<ReadingArticle | null>(
     () => BUILTIN_STORIES[0] || null
   );
   const [showTranslations, setShowTranslations] = useState(false);
+  const [isTranslating, setIsTranslating] = useState(false);
+  const [translateError, setTranslateError] = useState<string | null>(null);
   const [isGenerating, setIsGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [fallbackNotice, setFallbackNotice] = useState<string | null>(null);
@@ -267,6 +287,32 @@ export default function ReadingView({
   const [activeSentenceIdx, setActiveSentenceIdx] = useState<number | null>(null);
   const speechSessionRef = useRef(0);
   const speechRateRef = useRef<SpeechRate>(1.0);
+  const lookupAbortRef = useRef<AbortController | null>(null);
+  const translateAbortRef = useRef<AbortController | null>(null);
+  const prevUsernameRef = useRef(username);
+
+  // Combined local dictionary covering Stage 1 Ogden 850 + Stage 2/3+ customStages + readingWords
+  const combinedLocalWordMap = useMemo(() => {
+    const map = new Map<string, Word>();
+    for (const w of WORDS) {
+      map.set(w.word.trim().toLowerCase(), w);
+    }
+    for (const cs of customStages) {
+      for (const w of cs.words) {
+        const key = w.word.trim().toLowerCase();
+        if (key && !map.has(key)) {
+          map.set(key, w);
+        }
+      }
+    }
+    for (const rw of readingWords) {
+      const key = rw.word.trim().toLowerCase();
+      if (key && !map.has(key)) {
+        map.set(key, rw);
+      }
+    }
+    return map;
+  }, [customStages, readingWords]);
 
   useEffect(() => {
     speechRateRef.current = speechRate;
@@ -284,9 +330,34 @@ export default function ReadingView({
     setActiveSentenceIdx(null);
   }, []);
 
+  // Reset user-scoped reading UI state cleanly when switching accounts
+  useEffect(() => {
+    if (prevUsernameRef.current === username) return;
+    prevUsernameRef.current = username;
+    stopReadAloud();
+    lookupAbortRef.current?.abort();
+    translateAbortRef.current?.abort();
+    setSubMode('ai-story');
+    setActiveArticle(BUILTIN_STORIES[0] || null);
+    setShowTranslations(false);
+    setIsTranslating(false);
+    setTranslateError(null);
+    setGenerateError(null);
+    setFallbackNotice(null);
+    setCustomTitle('');
+    setCustomText('');
+    setIsEditingCustom(true);
+    setFileImportNotice(null);
+    setLookup(null);
+    setSelectedTokenKey(null);
+    setCompletedArticleIds(new Set());
+  }, [username, stopReadAloud]);
+
   useEffect(() => {
     return () => {
       speechSessionRef.current += 1;
+      lookupAbortRef.current?.abort();
+      translateAbortRef.current?.abort();
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         const synth = window.speechSynthesis;
         if (synth.speaking || synth.pending) {
@@ -414,13 +485,20 @@ export default function ReadingView({
     }
   };
 
+  const resetReaderOverlays = () => {
+    translateAbortRef.current?.abort();
+    setShowTranslations(false);
+    setIsTranslating(false);
+    setTranslateError(null);
+    setLookup(null);
+    setSelectedTokenKey(null);
+  };
+
   const handleSelectBuiltinStory = (story: ReadingArticle) => {
     stopReadAloud();
     setSubMode('ai-story');
     setActiveArticle(story);
-    setShowTranslations(false);
-    setLookup(null);
-    setSelectedTokenKey(null);
+    resetReaderOverlays();
     setGenerateError(null);
     setFallbackNotice(null);
   };
@@ -429,9 +507,7 @@ export default function ReadingView({
     stopReadAloud();
     setSubMode('ai-story');
     setActiveArticle(story);
-    setShowTranslations(false);
-    setLookup(null);
-    setSelectedTokenKey(null);
+    resetReaderOverlays();
     setGenerateError(null);
     setFallbackNotice(null);
   };
@@ -441,14 +517,16 @@ export default function ReadingView({
     setIsGenerating(true);
     setGenerateError(null);
     setFallbackNotice(null);
-    setLookup(null);
-    setSelectedTokenKey(null);
-    setShowTranslations(false);
+    resetReaderOverlays();
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 22000);
 
     try {
       const res = await fetch('/api/reading/generate-story', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({ username, model: geminiModel, activeStageId }),
       });
       const data = await res.json();
@@ -472,12 +550,19 @@ export default function ReadingView({
       onSaveAiStory(article);
       if (data.fallbackUsed && data.fallbackNotice) {
         setFallbackNotice(String(data.fallbackNotice));
+      } else if (data.aiFallbackUsed && data.modelUsed) {
+        setFallbackNotice(`主 AI 引擎超时或不可用，已自动切换 ${data.modelUsed} 完成本次生成。`);
       }
     } catch (err: any) {
-      setGenerateError(
-        err?.message || '生成今日小故事失败，可先阅读下方内置精选故事。'
-      );
+      if (err?.name === 'AbortError') {
+        setGenerateError('生成故事超时（超过 22 秒），请稍后重试或切换至 deepseek-flash 模型。');
+      } else {
+        setGenerateError(
+          err?.message || '生成今日小故事失败，可先阅读下方内置精选故事。'
+        );
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsGenerating(false);
     }
   };
@@ -544,9 +629,7 @@ export default function ReadingView({
     setActiveArticle(article);
     setIsEditingCustom(false);
     setFileImportNotice(null);
-    setShowTranslations(false);
-    setLookup(null);
-    setSelectedTokenKey(null);
+    resetReaderOverlays();
   };
 
   const handleOpenSavedCustomArticle = (article: ReadingArticle) => {
@@ -554,9 +637,93 @@ export default function ReadingView({
     setSubMode('custom');
     setActiveArticle(article);
     setIsEditingCustom(false);
-    setShowTranslations(false);
-    setLookup(null);
-    setSelectedTokenKey(null);
+    resetReaderOverlays();
+  };
+
+  const handleToggleTranslations = async () => {
+    if (!activeArticle || isTranslating) return;
+
+    if (showTranslations) {
+      setShowTranslations(false);
+      setTranslateError(null);
+      return;
+    }
+
+    const hasCachedTranslations =
+      activeArticle.paragraphs.length > 0 &&
+      activeArticle.paragraphs.every(
+        (p) => !p.en.trim() || (typeof p.zh === 'string' && p.zh.trim().length > 0)
+      );
+
+    if (hasCachedTranslations) {
+      setTranslateError(null);
+      setShowTranslations(true);
+      return;
+    }
+
+    translateAbortRef.current?.abort();
+    const controller = new AbortController();
+    translateAbortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), 20000);
+
+    setIsTranslating(true);
+    setTranslateError(null);
+
+    try {
+      const res = await fetch('/api/reading/translate-article', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
+        body: JSON.stringify({
+          username,
+          articleId: activeArticle.id,
+          title: activeArticle.title,
+          paragraphs: activeArticle.paragraphs,
+          model: geminiModel,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data?.error || 'AI 翻译请求失败，请稍后重试。');
+      }
+
+      if (translateAbortRef.current !== controller) return;
+
+      const nextTitleCn =
+        typeof data.titleCn === 'string' && data.titleCn.trim()
+          ? data.titleCn.trim()
+          : activeArticle.titleCn || '';
+      const nextParagraphs: StoryParagraph[] = Array.isArray(data.paragraphs)
+        ? data.paragraphs
+        : activeArticle.paragraphs;
+
+      setActiveArticle((prev) =>
+        prev && prev.id === activeArticle.id
+          ? { ...prev, titleCn: nextTitleCn, paragraphs: nextParagraphs }
+          : prev
+      );
+      onApplyTranslatedArticle({
+        articleId: activeArticle.id,
+        titleCn: nextTitleCn,
+        paragraphs: nextParagraphs,
+        serverUser: data.user,
+      });
+      setShowTranslations(true);
+    } catch (err: any) {
+      if (translateAbortRef.current !== controller) return;
+      if (err?.name === 'AbortError') {
+        setTranslateError('译文生成超时（超过 20 秒），请稍后重试或在设置中切换 deepseek-flash 模型。');
+      } else {
+        setTranslateError(
+          err?.message || '暂未配置可用 AI 翻译引擎，请在「我的 -> AI 阅读引擎」检查配置后再试。'
+        );
+      }
+    } finally {
+      window.clearTimeout(timeoutId);
+      if (translateAbortRef.current === controller) {
+        setIsTranslating(false);
+      }
+    }
   };
 
   const handleWordClick = async (
@@ -568,11 +735,22 @@ export default function ReadingView({
     const cleanWord = clickedWord.replace(/^['’"-]+|['’"-]+$/g, '');
     if (!cleanWord) return;
 
+    // Abort any previous in-flight lookup request when user rapidly clicks another word
+    lookupAbortRef.current?.abort();
+    const controller = new AbortController();
+    lookupAbortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 8500);
+
     const sentence = extractSentenceAround(paragraphText, charOffset);
     setSelectedTokenKey(tokenKey);
 
-    const localQuick = lookupClientOgdenWord(cleanWord);
+    const localQuick = lookupWordFromMap(cleanWord, combinedLocalWordMap);
 
+    // Non-blocking immediate render if word exists in Stage 1/2/3 local wordbooks
     setLookup({
       clickedWord: cleanWord,
       baseForm: localQuick?.baseForm || cleanWord,
@@ -580,12 +758,14 @@ export default function ReadingView({
       phonetic: localQuick?.phonetic || '',
       meaning: localQuick?.meaning || '',
       sentenceCn: '',
+      source: localQuick ? 'local' : undefined,
       loading: true,
       added: false,
     });
 
     // Fetch dictionary audio/phonetic in parallel
     fetchWordDetails(localQuick?.baseForm || cleanWord).then((dict) => {
+      if (lookupAbortRef.current !== controller) return;
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
         return {
@@ -600,12 +780,15 @@ export default function ReadingView({
       const res = await fetch('/api/reading/lookup-word', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({ word: cleanWord, sentence, username, model: geminiModel }),
       });
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data?.error || '查词失败');
       }
+      if (lookupAbortRef.current !== controller) return;
+
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
         return {
@@ -623,19 +806,30 @@ export default function ReadingView({
           sentenceCn: data.sentenceCn || '',
           audioUrl: data.audioUrl || prev.audioUrl,
           source: data.source,
+          modelUsed: data.modelUsed,
+          aiFallbackUsed: Boolean(data.aiFallbackUsed),
           warning: data.warning,
           loading: false,
           error: undefined,
         };
       });
     } catch (err: any) {
-      // Emergency client-side fallback so even offline/server-error guarantees Chinese meaning
+      if (lookupAbortRef.current !== controller) return;
+      if (err?.name === 'AbortError' && !timedOut) return;
+
+      const fallbackWarning = timedOut
+        ? 'AI 查词超过 8 秒未响应，已切换本地/免费词典释义'
+        : err?.message;
+
+      // Emergency client-side fallback so even offline/timeout guarantees Chinese meaning
       const [wordCn, sentCn] = await Promise.all([
         localQuick ? Promise.resolve(localQuick.meaning) : translateClientFallback(cleanWord),
         sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
           ? translateClientFallback(sentence)
           : Promise.resolve(''),
       ]);
+
+      if (lookupAbortRef.current !== controller) return;
 
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
@@ -648,7 +842,7 @@ export default function ReadingView({
             meaning: resolvedMeaning,
             sentenceCn: sentCn || '',
             source: localQuick ? 'local' : 'public-api',
-            warning: err?.message,
+            warning: fallbackWarning,
             loading: false,
             error: undefined,
           };
@@ -656,9 +850,11 @@ export default function ReadingView({
         return {
           ...prev,
           loading: false,
-          error: err?.message || '语境查词服务暂不可用',
+          error: fallbackWarning || '语境查词服务暂不可用，请稍后重试',
         };
       });
+    } finally {
+      window.clearTimeout(timeoutId);
     }
   };
 
@@ -705,9 +901,7 @@ export default function ReadingView({
     if (record.source === 'custom') {
       setIsEditingCustom(false);
     }
-    setShowTranslations(false);
-    setLookup(null);
-    setSelectedTokenKey(null);
+    resetReaderOverlays();
   };
 
   const renderClickableTokens = (
@@ -1441,25 +1635,29 @@ export default function ReadingView({
                   </div>
                 </div>
 
-                {activeArticle.source === 'ai-story' && (
-                  <button
-                    type="button"
-                    onClick={() => setShowTranslations((prev) => !prev)}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-natural-border/60 bg-natural-light/40 px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer"
-                  >
-                    {showTranslations ? (
-                      <>
-                        <EyeOff className="h-3.5 w-3.5" />
-                        隐藏译文
-                      </>
-                    ) : (
-                      <>
-                        <Eye className="h-3.5 w-3.5" />
-                        显示译文
-                      </>
-                    )}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  disabled={isTranslating}
+                  onClick={handleToggleTranslations}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-natural-border/60 bg-natural-light/40 px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors disabled:opacity-60 cursor-pointer"
+                >
+                  {isTranslating ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-natural-primary" />
+                      AI 翻译中...
+                    </>
+                  ) : showTranslations ? (
+                    <>
+                      <EyeOff className="h-3.5 w-3.5" />
+                      隐藏译文
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="h-3.5 w-3.5" />
+                      显示译文
+                    </>
+                  )}
+                </button>
 
                 {activeArticle.source === 'custom' &&
                   (!activeArticle.owner || activeArticle.owner === username) && (
@@ -1481,6 +1679,23 @@ export default function ReadingView({
               </div>
             </div>
           </div>
+
+          {translateError && (
+            <div className="flex items-start justify-between gap-2 rounded-2xl border border-amber-200 bg-amber-50/70 px-4 py-2.5 text-xs font-medium text-amber-900">
+              <div className="flex items-start gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 mt-0.5" />
+                <span>{translateError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTranslateError(null)}
+                className="text-amber-700 hover:text-amber-950 cursor-pointer shrink-0"
+                aria-label="关闭翻译提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Target words list for AI / Built-in story */}
           {activeArticle.source === 'ai-story' && activeArticle.targetWords.length > 0 && (
@@ -1687,8 +1902,10 @@ export default function ReadingView({
                   <div>
                     <div className="flex items-center justify-between text-[10px] font-semibold text-natural-muted">
                       <span>
-                        {lookup.source === 'gemini'
-                          ? 'AI 语境释义'
+                        {lookup.source === 'deepseek-flash'
+                          ? `AI 语境释义 (deepseek-flash${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                          : lookup.source === 'gemini'
+                          ? `AI 语境释义 (Gemini${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
                           : lookup.source === 'local'
                           ? '本地词库释义'
                           : '在线词典释义'}
@@ -1696,7 +1913,7 @@ export default function ReadingView({
                       {lookup.loading && (
                         <span className="inline-flex items-center gap-1 text-natural-primary">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          补充语境中...
+                          {lookup.meaning ? 'AI 补充语境中...' : '补充语境中...'}
                         </span>
                       )}
                     </div>

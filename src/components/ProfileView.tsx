@@ -1,4 +1,4 @@
-import React, { useState, useRef } from 'react';
+import React, { useState, useRef, useEffect } from 'react';
 import {
   Sliders,
   Volume2,
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { motion } from 'motion/react';
 import {
+  AiEngineStatus,
   CustomStage,
   DailyLog,
   DailySettings,
@@ -58,6 +59,7 @@ interface ProfileViewProps {
 
 const MODEL_PRESETS = [
   'gemini-flash-latest',
+  'deepseek-flash',
   'gemini-4-hydrogen',
   'gemini-3.1-flash-lite',
 ];
@@ -88,12 +90,41 @@ export default function ProfileView({
     dailySettings.geminiModel || 'gemini-flash-latest'
   );
   const [modelSavedMsg, setModelSavedMsg] = useState(false);
+  const [engineStatus, setEngineStatus] = useState<AiEngineStatus | null>(null);
 
   const [testingConn, setTestingConn] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
   } | null>(null);
+
+  useEffect(() => {
+    setGoalInput(String(dailySettings.dailyNewWordGoal));
+  }, [dailySettings.dailyNewWordGoal]);
+
+  useEffect(() => {
+    setModelInput(dailySettings.geminiModel || 'gemini-flash-latest');
+  }, [dailySettings.geminiModel]);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/reading/engine-status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active && data && typeof data.geminiConfigured === 'boolean') {
+          setEngineStatus({
+            geminiConfigured: Boolean(data.geminiConfigured),
+            deepseekConfigured: Boolean(data.deepseekConfigured),
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore network errors during background status check
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -156,15 +187,25 @@ export default function ProfileView({
         data = null;
       }
 
+      if (data?.engines && typeof data.engines.geminiConfigured === 'boolean') {
+        setEngineStatus({
+          geminiConfigured: Boolean(data.engines.geminiConfigured),
+          deepseekConfigured: Boolean(data.engines.deepseekConfigured),
+        });
+      }
+
       if (res.ok && data?.ok) {
+        const msg = data.fallbackUsed
+          ? `连接成功（已自动切换 ${data.model} · 耗时 ${data.latencyMs}ms）`
+          : `连接成功（模型 ${data.model} · 耗时 ${data.latencyMs}ms）`;
         setTestResult({
           ok: true,
-          message: `连接成功（模型 ${data.model} · 耗时 ${data.latencyMs}ms）`,
+          message: msg,
         });
       } else {
         const fallbackErr = rawText
           ? `连接失败 (HTTP ${res.status}): ${rawText.slice(0, 200)}`
-          : `连接失败 (HTTP ${res.status})，请检查服务端 GEMINI_API_KEY 或模型名称。`;
+          : `连接失败 (HTTP ${res.status})，请检查服务端 GEMINI_API_KEY / DEEPSEEK_API_KEY 或模型名称。`;
         setTestResult({
           ok: false,
           message: data?.error || fallbackErr,
@@ -200,6 +241,7 @@ export default function ProfileView({
         Array.isArray(parsed.notebook) ||
         Array.isArray(parsed.customStages) ||
         Array.isArray(parsed.customArticles) ||
+        Array.isArray(parsed.savedAiStories) ||
         Array.isArray(parsed.readingHistory);
 
       if (!hasValidField) {
@@ -717,8 +759,42 @@ export default function ProfileView({
             )}
           </div>
 
-          <div className="rounded-2xl bg-natural-light/35 border border-natural-border/30 p-3.5 text-xs text-natural-muted leading-relaxed">
-            Gemini API 密钥由服务端环境变量 <code className="font-mono text-natural-dark">GEMINI_API_KEY</code>（可在项目 Settings &gt; Secrets 或 <code className="font-mono text-natural-dark">.env</code> 中配置）安全托管；未配置时阅读模式仍可使用内置故事与免费离线词典兜底。
+          <div className="rounded-2xl bg-natural-light/35 border border-natural-border/30 p-3.5 text-xs text-natural-muted leading-relaxed space-y-2">
+            <p>
+              支持 Gemini 与 DeepSeek（<code className="font-mono text-natural-dark">deepseek-flash</code> 极速备用）双引擎自动容灾：密钥由服务端环境变量 <code className="font-mono text-natural-dark">GEMINI_API_KEY</code> / <code className="font-mono text-natural-dark">DEEPSEEK_API_KEY</code> 安全托管；主引擎超时或异常时将自动切换备用引擎，未配置时也可使用内置故事与离线词典兜底。
+            </p>
+            {engineStatus && (
+              <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                <span
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                    engineStatus.geminiConfigured
+                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      : 'bg-white border border-natural-border/50 text-natural-muted'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      engineStatus.geminiConfigured ? 'bg-emerald-500' : 'bg-natural-border'
+                    }`}
+                  />
+                  Gemini：{engineStatus.geminiConfigured ? '已配置' : '未配置'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                    engineStatus.deepseekConfigured
+                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      : 'bg-white border border-natural-border/50 text-natural-muted'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      engineStatus.deepseekConfigured ? 'bg-emerald-500' : 'bg-natural-border'
+                    }`}
+                  />
+                  DeepSeek (deepseek-flash)：{engineStatus.deepseekConfigured ? '已配置' : '未配置'}
+                </span>
+              </div>
+            )}
           </div>
 
           <form onSubmit={handleSaveModel} className="space-y-3">
@@ -779,7 +855,7 @@ export default function ProfileView({
               {testingConn ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  正在测试 Gemini 连接...
+                  正在测试 AI 引擎连接...
                 </>
               ) : (
                 <>

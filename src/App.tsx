@@ -11,6 +11,7 @@ import {
   ReadingArticle,
   ReadingRecord,
   ShareScope,
+  StoryParagraph,
 } from './types';
 import Login from './components/Login';
 import Header from './components/Header';
@@ -153,6 +154,25 @@ export default function App() {
     return Array.from(new Set(clean));
   };
 
+  const safeJsonParse = <T,>(raw: string | null, fallback: T): T => {
+    if (!raw) return fallback;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
+
+  const stopAllSpeech = () => {
+    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+      const synth = window.speechSynthesis;
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+      }
+    }
+  };
+
   // Sync state with server and backup to localStorage
   const syncProgress = useCallback(
     async (payload: {
@@ -282,6 +302,7 @@ export default function App() {
       initialCursors[cs.id] = cs.progressIndex;
     }
 
+    stopAllSpeech();
     setUsername(loadedUsername);
     setCurrentIndex(safeIndex);
     setHasFinishedAll(safeIndex >= WORDS.length);
@@ -298,6 +319,10 @@ export default function App() {
     setStageCursors(initialCursors);
     setStage(1);
     setMode('sequential');
+    setLevelCompletionNotice(null);
+    setConfirmReset(false);
+    setImportModalOpen(false);
+    setShowDailyCelebration(false);
     setNowTick(Date.now());
     localStorage.setItem('vocab_user', loadedUsername);
 
@@ -362,16 +387,16 @@ export default function App() {
 
       applyLoadedUserData(
         inputUsername,
-        localProgress ? parseInt(localProgress, 10) : 0,
-        localNotebook ? JSON.parse(localNotebook) : [],
-        localFsrs ? JSON.parse(localFsrs) : {},
-        localSettings ? JSON.parse(localSettings) : DEFAULT_DAILY_SETTINGS,
-        localDaily ? JSON.parse(localDaily) : {},
-        localStages ? JSON.parse(localStages) : [],
-        localReadingWords ? JSON.parse(localReadingWords) : [],
-        localReadingHistory ? JSON.parse(localReadingHistory) : [],
-        localCustomArticles ? JSON.parse(localCustomArticles) : [],
-        localAiStories ? JSON.parse(localAiStories) : []
+        localProgress ? parseInt(localProgress, 10) || 0 : 0,
+        safeJsonParse(localNotebook, []),
+        safeJsonParse(localFsrs, {}),
+        safeJsonParse(localSettings, DEFAULT_DAILY_SETTINGS),
+        safeJsonParse(localDaily, {}),
+        safeJsonParse(localStages, []),
+        safeJsonParse(localReadingWords, []),
+        safeJsonParse(localReadingHistory, []),
+        safeJsonParse(localCustomArticles, []),
+        safeJsonParse(localAiStories, [])
       );
     } finally {
       setIsLoading(false);
@@ -379,6 +404,7 @@ export default function App() {
   };
 
   const handleLogout = () => {
+    stopAllSpeech();
     localStorage.removeItem('vocab_user');
     setUsername(null);
     setCurrentIndex(0);
@@ -399,6 +425,8 @@ export default function App() {
     setHasFinishedAll(false);
     setLevelCompletionNotice(null);
     setConfirmReset(false);
+    setImportModalOpen(false);
+    setShowDailyCelebration(false);
   };
 
   const addToNotebook = (wordId: number) => {
@@ -1219,6 +1247,52 @@ export default function App() {
     });
   };
 
+  const handleApplyTranslatedArticle = ({
+    articleId,
+    titleCn,
+    paragraphs,
+    serverUser,
+  }: {
+    articleId: string;
+    titleCn: string;
+    paragraphs: StoryParagraph[];
+    serverUser?: any;
+  }) => {
+    if (serverUser) {
+      applyServerUserSlices(serverUser);
+    } else {
+      setCustomArticles((prev) => {
+        let changed = false;
+        const next = prev.map((art) => {
+          if (art.id === articleId) {
+            changed = true;
+            return { ...art, titleCn: titleCn || art.titleCn, paragraphs };
+          }
+          return art;
+        });
+        if (changed && username) {
+          localStorage.setItem(`vocab_custom_articles_${username}`, JSON.stringify(next));
+        }
+        return changed ? next : prev;
+      });
+    }
+
+    setReadingHistory((prev) => {
+      let changed = false;
+      const next = prev.map((rec) => {
+        if (rec.id === articleId) {
+          changed = true;
+          return { ...rec, titleCn: titleCn || rec.titleCn, paragraphs };
+        }
+        return rec;
+      });
+      if (changed && username) {
+        localStorage.setItem(`vocab_reading_history_${username}`, JSON.stringify(next));
+      }
+      return changed ? next : prev;
+    });
+  };
+
   // Stage Map handlers
   const handleSelectLevel = (targetStageId: string, startWordIndex: number) => {
     setActiveStageId(targetStageId);
@@ -1750,6 +1824,8 @@ export default function App() {
                 readingHistory={readingHistory}
                 customArticles={customArticles}
                 savedAiStories={savedAiStories}
+                customStages={customStages}
+                readingWords={readingWords}
                 onCompleteReading={handleCompleteReading}
                 onAddWordToFSRS={handleAddWordToFSRS}
                 onSaveCustomArticle={handleSaveCustomArticle}
@@ -1759,6 +1835,7 @@ export default function App() {
                 onDeleteAiStory={handleDeleteAiStory}
                 onToggleAiStoryScope={handleToggleAiStoryScope}
                 onDeleteReadingHistory={handleDeleteReadingHistory}
+                onApplyTranslatedArticle={handleApplyTranslatedArticle}
               />
             ) : mode === 'sequential' ? (
               hasFinishedAll || !currentSequentialWord ? (

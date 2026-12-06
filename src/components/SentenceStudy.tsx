@@ -68,10 +68,13 @@ export default function SentenceStudy({ word, onNext }: SentenceStudyProps) {
   // Highlight the target word in the English sentence (case-insensitive)
   const renderHighlightedSentence = () => {
     const text = word.en_example;
-    const target = word.word;
-    
-    // Create a regex to match the target word (with boundary checks if possible, or simple case-insensitive replace)
-    const regex = new RegExp(`(${target})`, 'gi');
+    const target = word.word.trim();
+    if (!target) {
+      return <span className="font-serif">{text}</span>;
+    }
+
+    const escapedTarget = target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const regex = new RegExp(`(${escapedTarget})`, 'gi');
     const parts = text.split(regex);
 
     return (

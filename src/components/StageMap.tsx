@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo } from 'react';
 import {
   Award,
   CheckCircle2,
@@ -49,23 +49,32 @@ export default function StageMap({
   const safeChunkSize = Math.max(1, chunkSize || 15);
   const [filterModeByStage, setFilterModeByStage] = useState<Record<string, StageFilterMode>>({});
 
-  const populatedCustomStages = customStages
-    .filter((s) => s.words.length > 0)
-    .sort((a, b) => a.stageNumber - b.stageNumber);
+  const populatedCustomStages = useMemo(
+    () =>
+      customStages
+        .filter((s) => s.words.length > 0)
+        .sort((a, b) => a.stageNumber - b.stageNumber),
+    [customStages]
+  );
 
-  const buildDynamicLevels = (words: Word[], stageProgress: number): DynamicLevel[] => {
-    const totalLevels = Math.ceil(words.length / safeChunkSize);
+  const buildDynamicLevels = (
+    words: Word[],
+    stageProgress: number,
+    chunk: number,
+    cards: Record<number, SerializedFSRSCard>
+  ): DynamicLevel[] => {
+    const totalLevels = Math.ceil(words.length / chunk);
     const rawLevels: DynamicLevel[] = [];
 
     for (let idx = 0; idx < totalLevels; idx++) {
       const levelNum = idx + 1;
-      const start = idx * safeChunkSize;
-      const end = Math.min((idx + 1) * safeChunkSize, words.length);
+      const start = idx * chunk;
+      const end = Math.min((idx + 1) * chunk, words.length);
       const levelTotal = end - start;
 
       let learnedInLevel = 0;
       for (let i = start; i < end; i++) {
-        if (i < stageProgress || Boolean(fsrsCards[words[i].id])) {
+        if (i < stageProgress || Boolean(cards[words[i].id])) {
           learnedInLevel += 1;
         }
       }
@@ -102,6 +111,25 @@ export default function StageMap({
 
     return rawLevels;
   };
+
+  const stage1Levels = useMemo(
+    () =>
+      buildDynamicLevels(
+        stage1Words,
+        Math.min(stage1Progress, stage1Words.length),
+        safeChunkSize,
+        fsrsCards
+      ),
+    [stage1Words, stage1Progress, safeChunkSize, fsrsCards]
+  );
+
+  const customStageLevelsMap = useMemo(() => {
+    const map = new Map<string, DynamicLevel[]>();
+    for (const st of populatedCustomStages) {
+      map.set(st.id, buildDynamicLevels(st.words, st.progressIndex, safeChunkSize, fsrsCards));
+    }
+    return map;
+  }, [populatedCustomStages, safeChunkSize, fsrsCards]);
 
   const renderLevelGrid = (
     stageId: string,
@@ -287,9 +315,9 @@ export default function StageMap({
     subtitle: string,
     words: Word[],
     progress: number,
+    levels: DynamicLevel[],
     scopeBadge?: { scope: 'global' | 'private'; owner?: string }
   ) => {
-    const levels = buildDynamicLevels(words, progress);
     const totalLevels = levels.length;
     const completedLevels = levels.filter((l) => l.isCompleted).length;
     const totalLearned = levels.reduce((acc, l) => acc + l.learnedInLevel, 0);
@@ -404,7 +432,8 @@ export default function StageMap({
         'Ogden 850 核心词',
         `基础高频 ${stage1Words.length} 词 · 自动划分为 ${stage1TotalLevels} 个关卡，保留您的历史学习进度`,
         stage1Words,
-        Math.min(stage1Progress, stage1Words.length)
+        Math.min(stage1Progress, stage1Words.length),
+        stage1Levels
       )}
 
       {/* Imported Custom Stages (Stage 2, Stage 3, ...) */}
@@ -416,6 +445,7 @@ export default function StageMap({
           stage.subtitle || '已导入扩展词书 · 已自动完成 Stage 1 去重',
           stage.words,
           stage.progressIndex,
+          customStageLevelsMap.get(stage.id) || [],
           {
             scope: stage.scope === 'private' ? 'private' : 'global',
             owner: stage.owner,

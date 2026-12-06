@@ -18,6 +18,7 @@ import { DailyLog, DailySettings, LearningMode, Stage4Mode } from '../types';
 import {
   calculateStreak,
   getLast30DaysHeatmap,
+  getLocalDateKey,
   getTodayLog,
   type HeatmapDay,
 } from '../utils/dailyLoop';
@@ -51,9 +52,10 @@ export default function DailyLoopPanel({
   const [selectedDay, setSelectedDay] = useState<HeatmapDay | null>(null);
 
   const now = new Date();
-  const todayLog = useMemo(() => getTodayLog(dailyLogs, now), [dailyLogs]);
-  const streak = useMemo(() => calculateStreak(dailyLogs, now), [dailyLogs]);
-  const heatmapDays = useMemo(() => getLast30DaysHeatmap(dailyLogs, now), [dailyLogs]);
+  const todayKey = getLocalDateKey(now);
+  const todayLog = useMemo(() => getTodayLog(dailyLogs, new Date()), [dailyLogs, todayKey]);
+  const streak = useMemo(() => calculateStreak(dailyLogs, new Date()), [dailyLogs, todayKey]);
+  const heatmapDays = useMemo(() => getLast30DaysHeatmap(dailyLogs, new Date()), [dailyLogs, todayKey]);
 
   const goalTarget = dailySettings.dailyNewWordGoal;
   const soundEnabled = dailySettings.soundEnabled ?? true;

@@ -97,3 +97,8 @@ export interface UserProgress {
 export type LearningStage = 1 | 2 | 3 | 4;
 
 export type LearningMode = 'sequential' | 'stages' | 'reading' | 'notebook' | 'profile';
+
+export interface AiEngineStatus {
+  geminiConfigured: boolean;
+  deepseekConfigured: boolean;
+}
