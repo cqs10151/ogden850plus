@@ -10,7 +10,7 @@ import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { WORDS } from "./src/data/words";
 
-const require = createRequire(import.meta.url);
+const require = createRequire(typeof __filename === "string" ? __filename : import.meta.url);
 
 const app = express();
 const PORT = 3000;
@@ -18,7 +18,7 @@ const DB_FILE = path.join(process.cwd(), "users_db.json");
 const SHARED_DB_FILE = path.join(process.cwd(), "shared_resources.json");
 const DICT_CACHE_FILE = path.resolve(process.cwd(), "dict_cache.json");
 const MAX_DICT_CACHE_ENTRIES = 10000;
-const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
+const DEFAULT_GROQ_MODEL = "openai/gpt-oss-20b";
 const AUDIO_CACHE_DIR = path.resolve(process.cwd(), "audio_cache");
 const MAX_AUDIO_CACHE_FILES = 3000;
 const TTS_TIMEOUT_MS = 10000;
@@ -405,8 +405,23 @@ function isDeepSeekModel(modelName: string): boolean {
   return /^deepseek/i.test(modelName.trim());
 }
 
+function isNonGeminiModel(modelName: string): boolean {
+  const trimmed = modelName.trim();
+  return (
+    isDeepSeekModel(trimmed) ||
+    trimmed.includes("/") ||
+    /^(openai|qwen|llama|mixtral|gemma|gpt-oss)/i.test(trimmed)
+  );
+}
+
+function stripThinkTags(rawText: string): string {
+  return String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+}
+
 function extractJsonObject<T = any>(rawText: string): T {
-  const trimmed = rawText.trim();
+  const trimmed = stripThinkTags(rawText);
   const withoutFence = trimmed
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
@@ -468,6 +483,41 @@ function formatGeminiError(err: any, fallbackMsg: string): { status: number; mes
     status: rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500,
     message: rawMsg || fallbackMsg,
   };
+}
+
+function formatShortEngineError(err: any, fallbackLabel = "请求异常"): string {
+  const formatted = formatGeminiError(err, fallbackLabel);
+  const status = formatted.status;
+  const msg = formatted.message;
+
+  if (status === 504 || err?.name === "AbortError" || /超时|timeout|aborted/i.test(msg)) {
+    const secMatch = msg.match(/>?\s*(\d+(?:\.\d+)?)\s*秒/);
+    return secMatch ? `超时 (>${secMatch[1]}s)` : "请求超时";
+  }
+  if (status === 404 || /does not exist|not found|404/i.test(msg)) {
+    return "404 模型无权限/不存在";
+  }
+  if (status === 401 || status === 403 || /invalid api key|unauthorized|permission/i.test(msg)) {
+    return `${status === 403 ? 403 : 401} Key 无效或无权限`;
+  }
+  if (status === 429 || /rate limit|quota|resource_exhausted/i.test(msg)) {
+    return "429 速率/额度受限";
+  }
+  if (status === 503 || /overloaded|unavailable|503/i.test(msg)) {
+    return "503 服务繁忙";
+  }
+  if (status === 400) {
+    const brief = msg.replace(/^.*?\):\s*/, "").slice(0, 28);
+    return brief ? `400 ${brief}` : "400 参数错误";
+  }
+  if (/返回空响应|空内容/i.test(msg)) {
+    return "返回空内容";
+  }
+  if (/ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|fetch failed/i.test(msg)) {
+    return "网络连接失败";
+  }
+  const clean = msg.replace(/^AI 服务错误 \([^)]+\):\s*/i, "").slice(0, 32);
+  return status >= 400 ? `${status} ${clean}` : clean || fallbackLabel;
 }
 
 // Match clicked word (including simple inflections) against Stage 1 + customStages + readingWords
@@ -1973,7 +2023,7 @@ async function callDeepSeekWithTimeout({
       throw err;
     }
 
-    const content = String(parsedBody?.choices?.[0]?.message?.content || "").trim();
+    const content = stripThinkTags(String(parsedBody?.choices?.[0]?.message?.content || ""));
     if (!content) {
       const err: any = new Error("DeepSeek deepseek-flash 返回空响应");
       err.status = 502;
@@ -1999,13 +2049,13 @@ async function callGroqWithTimeout({
   systemPrompt,
   userPrompt,
   jsonMode = false,
-  maxTokens = 2048,
+  maxCompletionTokens = 1024,
   timeoutMs = 4500,
 }: {
   systemPrompt?: string;
   userPrompt: string;
   jsonMode?: boolean;
-  maxTokens?: number;
+  maxCompletionTokens?: number;
   timeoutMs?: number;
 }): Promise<string> {
   const apiKey = getGroqApiKey();
@@ -2016,6 +2066,7 @@ async function callGroqWithTimeout({
   }
 
   const groqModel = getGroqModel();
+  const lowerModel = groqModel.toLowerCase();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -2029,9 +2080,16 @@ async function callGroqWithTimeout({
     const body: Record<string, any> = {
       model: groqModel,
       messages,
-      max_tokens: maxTokens,
+      max_completion_tokens: Math.max(1024, maxCompletionTokens),
       temperature: 0.25,
     };
+
+    if (lowerModel.includes("gpt-oss")) {
+      body.reasoning_effort = "low";
+    } else if (lowerModel.includes("qwen")) {
+      body.reasoning_effort = "none";
+    }
+
     if (jsonMode) {
       body.response_format = { type: "json_object" };
     }
@@ -2061,7 +2119,8 @@ async function callGroqWithTimeout({
       throw err;
     }
 
-    const content = String(parsedBody?.choices?.[0]?.message?.content || "").trim();
+    const rawContent = String(parsedBody?.choices?.[0]?.message?.content || "");
+    const content = stripThinkTags(rawContent);
     if (!content) {
       const err: any = new Error(`Groq (${groqModel}) 返回空响应`);
       err.status = 502;
@@ -2110,7 +2169,7 @@ async function runAiWithFailover<T>({
   latencyMs: number;
 }> {
   const cleanGeminiModel =
-    preferredGeminiModel && !isDeepSeekModel(preferredGeminiModel) && !/^llama/i.test(preferredGeminiModel)
+    preferredGeminiModel && !isNonGeminiModel(preferredGeminiModel)
       ? preferredGeminiModel.trim()
       : "gemini-flash-latest";
 
@@ -2194,16 +2253,15 @@ app.get("/api/reading/engine-status", (_req, res) => {
 });
 
 // API: Test AI engine connectivity across configured engines (Groq 4.5s / DeepSeek 6s / Gemini 4s)
-app.post("/api/reading/test-connection", async (req, res) => {
+async function handleAiConnectionTest(req: express.Request, res: express.Response) {
   const engines = getEngineStatus();
   const requestedModel =
     typeof req.body?.model === "string" && req.body.model.trim()
       ? req.body.model.trim()
       : "gemini-flash-latest";
-  const geminiModelToTest =
-    !isDeepSeekModel(requestedModel) && !/^llama/i.test(requestedModel)
-      ? requestedModel
-      : "gemini-flash-latest";
+  const geminiModelToTest = !isNonGeminiModel(requestedModel)
+    ? requestedModel
+    : "gemini-flash-latest";
 
   type EngineProbe = {
     configured: boolean;
@@ -2211,6 +2269,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
     model?: string;
     latencyMs?: number;
     error?: string;
+    shortError?: string;
   };
 
   const probeGroq = async (): Promise<EngineProbe> => {
@@ -2220,7 +2279,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
       await callGroqWithTimeout({
         userPrompt: "Reply with OK only.",
         jsonMode: false,
-        maxTokens: 16,
+        maxCompletionTokens: 1024,
         timeoutMs: 4500,
       });
       return {
@@ -2236,6 +2295,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
         model: getGroqModel(),
         latencyMs: Date.now() - started,
         error: formatGeminiError(err, "Groq 连接失败").message,
+        shortError: formatShortEngineError(err, "Groq 连接失败"),
       };
     }
   };
@@ -2248,7 +2308,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
         userPrompt: "Reply with OK only.",
         jsonMode: false,
         disableThinking: true,
-        maxTokens: 16,
+        maxTokens: 64,
         timeoutMs: 6000,
       });
       return {
@@ -2264,6 +2324,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
         model: "deepseek-flash",
         latencyMs: Date.now() - started,
         error: formatGeminiError(err, "DeepSeek 连接失败").message,
+        shortError: formatShortEngineError(err, "DeepSeek 连接失败"),
       };
     }
   };
@@ -2280,7 +2341,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
         { maxOutputTokens: 256 },
         4000
       );
-      const replyText = (response.text ?? "").trim();
+      const replyText = stripThinkTags(response.text ?? "");
       if (!replyText) {
         const finishReason = response.candidates?.[0]?.finishReason;
         throw new Error(
@@ -2302,6 +2363,7 @@ app.post("/api/reading/test-connection", async (req, res) => {
         model: geminiModelToTest,
         latencyMs: Date.now() - started,
         error: formatGeminiError(err, "Gemini 连接失败").message,
+        shortError: formatShortEngineError(err, "Gemini 连接失败"),
       };
     }
   };
@@ -2368,7 +2430,11 @@ app.post("/api/reading/test-connection", async (req, res) => {
       gemini: geminiCheck,
     },
   });
-});
+}
+
+app.post("/api/reading/test-connection", handleAiConnectionTest);
+app.post("/api/ai-test", handleAiConnectionTest);
+app.get("/api/ai-test", handleAiConnectionTest);
 
 // API: Generate personalized CEFR A2 short story (Groq -> DeepSeek -> Gemini 4s fast failover)
 app.post("/api/reading/generate-story", async (req, res) => {
@@ -2417,7 +2483,7 @@ Return strict JSON with keys: title, titleCn, paragraphs (array of { en, zh }), 
           systemPrompt: systemInstruction,
           userPrompt: prompt,
           jsonMode: true,
-          maxTokens: 2048,
+          maxCompletionTokens: 4096,
           timeoutMs,
         });
         return extractJsonObject(rawText);
@@ -2591,7 +2657,7 @@ Return strict JSON only with format:
           systemPrompt: systemInstruction,
           userPrompt: prompt,
           jsonMode: true,
-          maxTokens: 4096,
+          maxCompletionTokens: 4096,
           timeoutMs,
         });
         return extractJsonObject(rawText);
@@ -2744,22 +2810,6 @@ app.post("/api/reading/lookup-word", async (req, res) => {
     const baseCacheKey = makeDictBaseKey(cleanWord);
     const cachedCtx = getDictCacheEntry(ctxCacheKey);
 
-    // 0. Exact (word + sentence) AI context cache hit -> 0ms instant return
-    if (cachedCtx && cachedCtx.meaning) {
-      return res.json({
-        word: cleanWord,
-        baseForm: cachedCtx.baseForm || cleanWord,
-        phonetic: cachedCtx.phonetic || `/${cleanWord.toLowerCase()}/`,
-        meaning: cachedCtx.meaning,
-        sentenceCn: cachedCtx.sentenceCn || "",
-        source: cachedCtx.source || "cache",
-        modelUsed: cachedCtx.modelUsed,
-        cached: true,
-        hasAiContext: true,
-        latencyMs: Date.now() - startedAt,
-      });
-    }
-
     // 1. Millisecond local lookup: Stage 1~3 wordbooks + ECDICT SQLite + dict_cache base entry
     const db = readDB();
     const shared = readSharedDB();
@@ -2775,19 +2825,41 @@ app.post("/api/reading/lookup-word", async (req, res) => {
     const ecdictHit = lookupEcdictWord(cleanWord);
     const baseCacheHit = getDictCacheEntry(baseCacheKey);
 
-    const instantMeaning =
-      localHit?.meaning || ecdictHit?.meaning || baseCacheHit?.meaning || "";
-    const instantBaseForm =
-      localHit?.baseForm || ecdictHit?.baseForm || baseCacheHit?.baseForm || cleanWord;
-    const instantPhonetic =
-      localHit?.phonetic || ecdictHit?.phonetic || baseCacheHit?.phonetic || "";
-    const instantSource: "local" | "ecdict" | "cache" | undefined = localHit
+    // Authoritative dictionary meaning (local Stage 1~3 > local ECDICT > non-AI base cache)
+    const authoritativeMeaning = localHit?.meaning || ecdictHit?.meaning || "";
+    const authoritativeBaseForm = localHit?.baseForm || ecdictHit?.baseForm || "";
+    const authoritativePhonetic = localHit?.phonetic || ecdictHit?.phonetic || "";
+    const authoritativeSource: "local" | "ecdict" | undefined = localHit
       ? "local"
       : ecdictHit
       ? "ecdict"
-      : baseCacheHit
-      ? "cache"
       : undefined;
+
+    const instantMeaning = authoritativeMeaning || baseCacheHit?.meaning || "";
+    const instantBaseForm = authoritativeBaseForm || baseCacheHit?.baseForm || cleanWord;
+    const instantPhonetic = authoritativePhonetic || baseCacheHit?.phonetic || "";
+    const instantSource: "local" | "ecdict" | "cache" | undefined =
+      authoritativeSource || (baseCacheHit ? "cache" : undefined);
+
+    // 0. Exact (word + sentence) AI context cache hit -> 0ms instant return
+    // Always preserve authoritative local / ECDICT main meaning and source if present!
+    if (cachedCtx && cachedCtx.meaning) {
+      return res.json({
+        word: cleanWord,
+        baseForm: authoritativeBaseForm || cachedCtx.baseForm || cleanWord,
+        phonetic:
+          authoritativePhonetic || cachedCtx.phonetic || `/${cleanWord.toLowerCase()}/`,
+        meaning: authoritativeMeaning || cachedCtx.meaning,
+        sentenceCn: cachedCtx.sentenceCn || "",
+        source: authoritativeSource || cachedCtx.source || "cache",
+        modelUsed: cachedCtx.modelUsed,
+        aiContextMeaning: cachedCtx.meaning,
+        aiEngine: cachedCtx.source,
+        cached: true,
+        hasAiContext: true,
+        latencyMs: Date.now() - startedAt,
+      });
+    }
 
     const engines = getEngineStatus();
     const hasAnyAi =
@@ -2801,7 +2873,7 @@ app.post("/api/reading/lookup-word", async (req, res) => {
         meaning: instantMeaning,
         sentenceCn: "",
         source: instantSource,
-        cached: Boolean(baseCacheHit && !localHit && !ecdictHit),
+        cached: Boolean(baseCacheHit && !authoritativeMeaning),
         hasAiContext: false,
         hasAnyAi,
         ecdictReady: engines.ecdictReady,
@@ -2841,7 +2913,7 @@ Return strict JSON with keys:
               systemPrompt: systemInstruction,
               userPrompt: prompt,
               jsonMode: true,
-              maxTokens: 512,
+              maxCompletionTokens: 1024,
               timeoutMs,
             });
             return extractJsonObject(rawText);
@@ -2880,7 +2952,7 @@ Return strict JSON with keys:
               },
               timeoutMs
             );
-            const rawText = (response.text ?? "").trim();
+            const rawText = stripThinkTags(response.text ?? "");
             if (!rawText) {
               const err: any = new Error("Gemini 返回空词典结果");
               err.status = 502;
@@ -2892,17 +2964,19 @@ Return strict JSON with keys:
 
         const parsed = routed.result;
         if (parsed?.meaning) {
-          const resolvedSource =
+          const resolvedAiEngine =
             routed.engine === "groq"
               ? "groq"
               : routed.engine === "deepseek"
               ? "deepseek-flash"
               : "gemini";
-          const resolvedBase = String(parsed.baseForm || instantBaseForm || cleanWord).trim();
-          const resolvedPhonetic = String(
-            parsed.phonetic || instantPhonetic || `/${cleanWord.toLowerCase()}/`
+          const resolvedBase = String(
+            authoritativeBaseForm || parsed.baseForm || instantBaseForm || cleanWord
           ).trim();
-          const resolvedMeaning = String(parsed.meaning).trim();
+          const resolvedPhonetic = String(
+            authoritativePhonetic || parsed.phonetic || instantPhonetic || `/${cleanWord.toLowerCase()}/`
+          ).trim();
+          const resolvedAiMeaning = String(parsed.meaning).trim();
           const resolvedSentenceCn = String(parsed.sentenceCn || "").trim();
 
           const nowTs = Date.now();
@@ -2910,9 +2984,9 @@ Return strict JSON with keys:
             word: cleanWord,
             baseForm: resolvedBase,
             phonetic: resolvedPhonetic,
-            meaning: resolvedMeaning,
+            meaning: resolvedAiMeaning,
             sentenceCn: resolvedSentenceCn,
-            source: resolvedSource,
+            source: resolvedAiEngine,
             modelUsed: routed.modelUsed,
             updatedAt: nowTs,
           });
@@ -2921,8 +2995,8 @@ Return strict JSON with keys:
               word: cleanWord,
               baseForm: resolvedBase,
               phonetic: resolvedPhonetic,
-              meaning: resolvedMeaning,
-              source: resolvedSource,
+              meaning: resolvedAiMeaning,
+              source: resolvedAiEngine,
               modelUsed: routed.modelUsed,
               updatedAt: nowTs,
             });
@@ -2932,9 +3006,12 @@ Return strict JSON with keys:
             word: cleanWord,
             baseForm: resolvedBase,
             phonetic: resolvedPhonetic,
-            meaning: resolvedMeaning,
+            // Preserve authoritative local / ECDICT main meaning & source when present!
+            meaning: authoritativeMeaning || resolvedAiMeaning,
             sentenceCn: resolvedSentenceCn,
-            source: resolvedSource,
+            source: authoritativeSource || resolvedAiEngine,
+            aiContextMeaning: resolvedAiMeaning,
+            aiEngine: resolvedAiEngine,
             modelUsed: routed.modelUsed,
             aiFallbackUsed: routed.fallbackUsed,
             hasAiContext: true,
@@ -2945,7 +3022,7 @@ Return strict JSON with keys:
       } catch (err: any) {
         const formatted = formatGeminiError(err, "AI 查词请求失败");
         console.warn("AI lookup fallback triggered:", formatted.message);
-        aiWarning = formatted.message;
+        aiWarning = formatShortEngineError(err, "AI 语境请求失败");
       }
     }
 

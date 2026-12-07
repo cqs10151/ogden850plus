@@ -70,7 +70,7 @@ interface ProfileViewProps {
 }
 
 const MODEL_PRESETS = [
-  'llama-3.3-70b-versatile',
+  'openai/gpt-oss-20b',
   'deepseek-flash',
   'gemini-flash-latest',
   'gemini-4-hydrogen',
@@ -110,7 +110,14 @@ export default function ProfileView({
     message: string;
     checks?: Record<
       'groq' | 'deepseek' | 'gemini',
-      { configured: boolean; ok: boolean; latencyMs?: number; error?: string; model?: string }
+      {
+        configured: boolean;
+        ok: boolean;
+        latencyMs?: number;
+        error?: string;
+        shortError?: string;
+        model?: string;
+      }
     >;
   } | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
@@ -405,23 +412,257 @@ export default function ProfileView({
         )}
       </div>
 
-      {/* Responsive 2-Column Bento Layout on Desktop, Single Column on Mobile */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        {/* MODULE A: Daily Loop & 30-Day Heatmap Calendar */}
-        <DailyLoopPanel
-          variant="sidebar"
-          hideSettingsToggle={true}
-          dailyLogs={dailyLogs}
-          dailySettings={dailySettings}
-          dueCount={dueCount}
-          mode={mode}
-          onSwitchMode={onSwitchMode}
-          onUpdateSettings={onUpdateSettings}
-          onToggleReading={onToggleReading}
-        />
+      {/* Responsive 2-Column Independent Stack Layout on Desktop, Single Column on Mobile */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <div className="space-y-6">
+          {/* MODULE A: Daily Loop & 30-Day Heatmap Calendar */}
+          <DailyLoopPanel
+            variant="sidebar"
+            hideSettingsToggle={true}
+            dailyLogs={dailyLogs}
+            dailySettings={dailySettings}
+            dueCount={dueCount}
+            mode={mode}
+            onSwitchMode={onSwitchMode}
+            onUpdateSettings={onUpdateSettings}
+            onToggleReading={onToggleReading}
+          />
 
-        {/* MODULE B: Learning Preferences */}
-        <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-5">
+          {/* MODULE C: Wordbook Management & Data Backup Center */}
+          <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-4">
+            <div className="flex items-center justify-between gap-2 border-b border-natural-light pb-3">
+              <div className="flex items-center gap-2">
+                <Database className="h-4 w-4 text-natural-primary" />
+                <h3 className="text-sm font-extrabold text-natural-dark">词库管理与数据中心</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() =>
+                  onOpenImportModal(stage2 && stage2.words.length > 0 ? 'new' : 'stage-2')
+                }
+                className="inline-flex items-center gap-1.5 rounded-xl bg-natural-primary px-3 py-1.5 text-xs font-semibold text-white hover:bg-natural-dark transition-colors cursor-pointer"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                导入新词书
+              </button>
+            </div>
+
+            {/* Stage List */}
+            <div className="space-y-2.5">
+              {/* Stage 1 Core */}
+              <div className="rounded-2xl border border-natural-border/40 bg-natural-light/25 p-3.5 flex items-center justify-between gap-2">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-2 text-xs">
+                    <span className="font-mono font-bold text-natural-primary">Stage 1</span>
+                    <span className="font-bold text-natural-dark truncate">Ogden 850 核心词</span>
+                  </div>
+                  <p className="text-[11px] text-natural-muted font-mono tabular-nums mt-0.5">
+                    共 {stage1Words.length} 词 · 已学 {Math.min(stage1Progress, stage1Words.length)} 词
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSelectLevel('stage-1', Math.min(stage1Progress, stage1Words.length))}
+                  className="inline-flex items-center gap-1 rounded-xl border border-natural-border/60 bg-white px-3 py-1.5 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer shrink-0"
+                >
+                  <Play className="h-3 w-3 text-natural-primary" />
+                  学习
+                </button>
+              </div>
+
+              {/* Stage 2 Empty Prompt */}
+              {(!stage2 || stage2.words.length === 0) && (
+                <div className="rounded-2xl border border-dashed border-natural-border bg-natural-light/15 p-4 text-center space-y-2.5">
+                  <p className="text-xs font-bold text-natural-dark">
+                    Stage 2 · 进阶扩展词库待导入
+                  </p>
+                  <p className="text-[11px] text-natural-muted leading-relaxed">
+                    完成 Stage 1 或准备好进阶词书后，可导入 VOA 1500 / 4000 Essential 等 CSV / JSON 词库（自动对比去重）。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => onOpenImportModal('stage-2')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-natural-primary/40 bg-white px-4 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-natural-primary" />
+                    导入 CSV / JSON 扩展词库
+                  </button>
+                </div>
+              )}
+
+              {/* Imported Custom Stages */}
+              {sortedCustomStages.map((cs) => {
+                const isOwner = !cs.owner || cs.owner === username;
+                const isPrivate = cs.scope === 'private';
+                return (
+                  <div
+                    key={cs.id}
+                    className="rounded-2xl border border-natural-border/40 bg-natural-light/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                        <span className="font-mono font-bold text-natural-primary">
+                          Stage {cs.stageNumber}
+                        </span>
+                        <span className="font-bold text-natural-dark truncate">{cs.title}</span>
+                        {isPrivate ? (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
+                            <Lock className="h-2.5 w-2.5" />
+                            仅自己可见
+                          </span>
+                        ) : (
+                          <span className="inline-flex items-center gap-1 rounded-md bg-[#eef4e5] border border-natural-primary/25 px-1.5 py-0.5 text-[10px] font-semibold text-natural-dark">
+                            <Globe className="h-2.5 w-2.5 text-natural-primary" />
+                            全局共享{!isOwner && cs.owner ? ` · ${cs.owner}` : ''}
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[11px] text-natural-muted font-mono tabular-nums mt-0.5">
+                        共 {cs.words.length} 词 · 我的进度 {Math.min(cs.progressIndex, cs.words.length)} 词
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                      {isOwner && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onToggleStageScope(cs.id, isPrivate ? 'global' : 'private')
+                          }
+                          className="inline-flex items-center gap-1 rounded-lg border border-natural-border/60 bg-white px-2 py-1.5 text-[11px] font-semibold text-natural-muted hover:text-natural-dark hover:bg-natural-light cursor-pointer"
+                          title={isPrivate ? '切换为所有登录用户可见' : '切换为仅自己可见'}
+                        >
+                          {isPrivate ? (
+                            <>
+                              <Globe className="h-3 w-3 text-natural-primary" />
+                              设为全局
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="h-3 w-3 text-amber-600" />
+                              设为私有
+                            </>
+                          )}
+                        </button>
+                      )}
+
+                      {isOwner && cs.id === 'stage-2' && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenImportModal('stage-2')}
+                          className="rounded-lg border border-natural-border/60 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-natural-dark hover:bg-natural-light cursor-pointer"
+                        >
+                          追加
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => onSelectLevel(cs.id, cs.progressIndex)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-natural-border/60 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-natural-dark hover:bg-natural-light cursor-pointer"
+                      >
+                        <BookOpen className="h-3 w-3 text-natural-primary" />
+                        学习
+                      </button>
+
+                      {isOwner &&
+                        (confirmDeleteId === cs.id ? (
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onDeleteCustomStage(cs.id);
+                                setConfirmDeleteId(null);
+                              }}
+                              className="rounded bg-natural-coral px-2 py-1 text-[10px] font-bold text-white cursor-pointer"
+                            >
+                              删
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="rounded bg-natural-light px-2 py-1 text-[10px] font-semibold text-natural-dark cursor-pointer"
+                            >
+                              取消
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(cs.id)}
+                            className="flex h-7 w-7 items-center justify-center rounded-lg border border-natural-border/50 bg-white text-natural-muted hover:text-natural-coral cursor-pointer"
+                            title="移除该词库"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <hr className="border-natural-light" />
+
+            {/* Export & Import JSON Backup (Unified vertical flex-col layout) */}
+            <div className="space-y-2.5">
+              <div className="flex flex-col gap-3">
+                <div>
+                  <p className="text-xs font-bold text-natural-dark">学习进度本地备份与恢复</p>
+                  <p className="text-[11px] text-natural-muted mt-0.5 leading-relaxed">
+                    导出或恢复词汇进度、FSRS 卡片、打卡日历、扩展词书与自定义文章
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <input
+                    ref={backupFileRef}
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={handleSelectBackupFile}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={onExportBackup}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-natural-border/70 bg-natural-light/40 px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer"
+                  >
+                    <Download className="h-3.5 w-3.5 text-natural-primary" />
+                    导出进度备份 (.json)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => backupFileRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-natural-primary/50 bg-white px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light/50 transition-colors cursor-pointer"
+                  >
+                    <Upload className="h-3.5 w-3.5 text-natural-primary" />
+                    导入恢复备份 (.json)
+                  </button>
+                </div>
+              </div>
+
+              {backupStatusMsg && (
+                <div
+                  className={`flex items-start gap-2 rounded-2xl border px-3 py-2.5 text-xs font-semibold ${
+                    backupStatusMsg.ok
+                      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800'
+                      : 'border-natural-coral/30 bg-natural-coral/10 text-natural-coral'
+                  }`}
+                >
+                  {backupStatusMsg.ok ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0 text-natural-coral mt-0.5" />
+                  )}
+                  <span>{backupStatusMsg.text}</span>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="space-y-6">
+          {/* MODULE B: Learning Preferences */}
+          <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-5">
           <div className="flex items-center justify-between border-b border-natural-light pb-3">
             <div className="flex items-center gap-2">
               <Sliders className="h-4 w-4 text-natural-primary" />
@@ -693,241 +934,10 @@ export default function ProfileView({
               )}
             </button>
           </div>
-        </div>
-
-        {/* MODULE C: Wordbook Management & Data Backup Center */}
-        <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-4">
-          <div className="flex items-center justify-between gap-2 border-b border-natural-light pb-3">
-            <div className="flex items-center gap-2">
-              <Database className="h-4 w-4 text-natural-primary" />
-              <h3 className="text-sm font-extrabold text-natural-dark">词库管理与数据中心</h3>
-            </div>
-            <button
-              type="button"
-              onClick={() =>
-                onOpenImportModal(stage2 && stage2.words.length > 0 ? 'new' : 'stage-2')
-              }
-              className="inline-flex items-center gap-1.5 rounded-xl bg-natural-primary px-3 py-1.5 text-xs font-semibold text-white hover:bg-natural-dark transition-colors cursor-pointer"
-            >
-              <Upload className="h-3.5 w-3.5" />
-              导入新词书
-            </button>
           </div>
 
-          {/* Stage List */}
-          <div className="space-y-2.5">
-            {/* Stage 1 Core */}
-            <div className="rounded-2xl border border-natural-border/40 bg-natural-light/25 p-3.5 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <div className="flex items-center gap-2 text-xs">
-                  <span className="font-mono font-bold text-natural-primary">Stage 1</span>
-                  <span className="font-bold text-natural-dark truncate">Ogden 850 核心词</span>
-                </div>
-                <p className="text-[11px] text-natural-muted font-mono tabular-nums mt-0.5">
-                  共 {stage1Words.length} 词 · 已学 {Math.min(stage1Progress, stage1Words.length)} 词
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => onSelectLevel('stage-1', Math.min(stage1Progress, stage1Words.length))}
-                className="inline-flex items-center gap-1 rounded-xl border border-natural-border/60 bg-white px-3 py-1.5 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer shrink-0"
-              >
-                <Play className="h-3 w-3 text-natural-primary" />
-                学习
-              </button>
-            </div>
-
-            {/* Stage 2 Empty Prompt (moved here from StageMap) */}
-            {(!stage2 || stage2.words.length === 0) && (
-              <div className="rounded-2xl border border-dashed border-natural-border bg-natural-light/15 p-4 text-center space-y-2.5">
-                <p className="text-xs font-bold text-natural-dark">
-                  Stage 2 · 进阶扩展词库待导入
-                </p>
-                <p className="text-[11px] text-natural-muted leading-relaxed">
-                  完成 Stage 1 或准备好进阶词书后，可导入 VOA 1500 / 4000 Essential 等 CSV / JSON 词库（自动对比去重）。
-                </p>
-                <button
-                  type="button"
-                  onClick={() => onOpenImportModal('stage-2')}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-natural-primary/40 bg-white px-4 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer"
-                >
-                  <Upload className="h-3.5 w-3.5 text-natural-primary" />
-                  导入 CSV / JSON 扩展词库
-                </button>
-              </div>
-            )}
-
-            {/* Imported Custom Stages */}
-            {sortedCustomStages.map((cs) => {
-              const isOwner = !cs.owner || cs.owner === username;
-              const isPrivate = cs.scope === 'private';
-              return (
-                <div
-                  key={cs.id}
-                  className="rounded-2xl border border-natural-border/40 bg-natural-light/25 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                      <span className="font-mono font-bold text-natural-primary">
-                        Stage {cs.stageNumber}
-                      </span>
-                      <span className="font-bold text-natural-dark truncate">{cs.title}</span>
-                      {isPrivate ? (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-amber-50 border border-amber-200/70 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
-                          <Lock className="h-2.5 w-2.5" />
-                          仅自己可见
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 rounded-md bg-[#eef4e5] border border-natural-primary/25 px-1.5 py-0.5 text-[10px] font-semibold text-natural-dark">
-                          <Globe className="h-2.5 w-2.5 text-natural-primary" />
-                          全局共享{!isOwner && cs.owner ? ` · ${cs.owner}` : ''}
-                        </span>
-                      )}
-                    </div>
-                    <p className="text-[11px] text-natural-muted font-mono tabular-nums mt-0.5">
-                      共 {cs.words.length} 词 · 我的进度 {Math.min(cs.progressIndex, cs.words.length)} 词
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    {isOwner && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onToggleStageScope(cs.id, isPrivate ? 'global' : 'private')
-                        }
-                        className="inline-flex items-center gap-1 rounded-lg border border-natural-border/60 bg-white px-2 py-1.5 text-[11px] font-semibold text-natural-muted hover:text-natural-dark hover:bg-natural-light cursor-pointer"
-                        title={isPrivate ? '切换为所有登录用户可见' : '切换为仅自己可见'}
-                      >
-                        {isPrivate ? (
-                          <>
-                            <Globe className="h-3 w-3 text-natural-primary" />
-                            设为全局
-                          </>
-                        ) : (
-                          <>
-                            <Lock className="h-3 w-3 text-amber-600" />
-                            设为私有
-                          </>
-                        )}
-                      </button>
-                    )}
-
-                    {isOwner && cs.id === 'stage-2' && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenImportModal('stage-2')}
-                        className="rounded-lg border border-natural-border/60 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-natural-dark hover:bg-natural-light cursor-pointer"
-                      >
-                        追加
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={() => onSelectLevel(cs.id, cs.progressIndex)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-natural-border/60 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-natural-dark hover:bg-natural-light cursor-pointer"
-                    >
-                      <BookOpen className="h-3 w-3 text-natural-primary" />
-                      学习
-                    </button>
-
-                    {isOwner &&
-                      (confirmDeleteId === cs.id ? (
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              onDeleteCustomStage(cs.id);
-                              setConfirmDeleteId(null);
-                            }}
-                            className="rounded bg-natural-coral px-2 py-1 text-[10px] font-bold text-white cursor-pointer"
-                          >
-                            删
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteId(null)}
-                            className="rounded bg-natural-light px-2 py-1 text-[10px] font-semibold text-natural-dark cursor-pointer"
-                          >
-                            取消
-                          </button>
-                        </div>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(cs.id)}
-                          className="flex h-7 w-7 items-center justify-center rounded-lg border border-natural-border/50 bg-white text-natural-muted hover:text-natural-coral cursor-pointer"
-                          title="移除该词库"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
-                      ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-
-          <hr className="border-natural-light" />
-
-          {/* Export & Import JSON Backup (Unified vertical flex-col layout) */}
-          <div className="space-y-2.5">
-            <div className="flex flex-col gap-3">
-              <div>
-                <p className="text-xs font-bold text-natural-dark">学习进度本地备份与恢复</p>
-                <p className="text-[11px] text-natural-muted mt-0.5 leading-relaxed">
-                  导出或恢复词汇进度、FSRS 卡片、打卡日历、扩展词书与自定义文章
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <input
-                  ref={backupFileRef}
-                  type="file"
-                  accept=".json,application/json"
-                  onChange={handleSelectBackupFile}
-                  className="hidden"
-                />
-                <button
-                  type="button"
-                  onClick={onExportBackup}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-natural-border/70 bg-natural-light/40 px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors cursor-pointer"
-                >
-                  <Download className="h-3.5 w-3.5 text-natural-primary" />
-                  导出进度备份 (.json)
-                </button>
-                <button
-                  type="button"
-                  onClick={() => backupFileRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-natural-primary/50 bg-white px-3.5 py-2 text-xs font-semibold text-natural-dark hover:bg-natural-light/50 transition-colors cursor-pointer"
-                >
-                  <Upload className="h-3.5 w-3.5 text-natural-primary" />
-                  导入恢复备份 (.json)
-                </button>
-              </div>
-            </div>
-
-            {backupStatusMsg && (
-              <div
-                className={`flex items-start gap-2 rounded-2xl border px-3 py-2.5 text-xs font-semibold ${
-                  backupStatusMsg.ok
-                    ? 'border-emerald-200 bg-emerald-50/80 text-emerald-800'
-                    : 'border-natural-coral/30 bg-natural-coral/10 text-natural-coral'
-                }`}
-              >
-                {backupStatusMsg.ok ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0 text-natural-coral mt-0.5" />
-                )}
-                <span>{backupStatusMsg.text}</span>
-              </div>
-            )}
-          </div>
-        </div>
-
-        {/* MODULE D: AI Reading Engine & Model Connectivity */}
-        <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-4">
+          {/* MODULE D: AI Reading Engine & Model Connectivity */}
+          <div className="rounded-3xl border border-natural-border/40 bg-white p-5 sm:p-6 shadow-[0_20px_50px_rgba(138,154,91,0.06)] space-y-4">
           <div className="flex items-center justify-between border-b border-natural-light pb-3">
             <div className="flex items-center gap-2">
               <Sparkles className="h-4 w-4 text-natural-primary" />
@@ -1120,7 +1130,7 @@ export default function ProfileView({
                             ? '未配置'
                             : c.ok
                             ? `✓ ${c.latencyMs}ms`
-                            : '✗ 超时/异常'}
+                            : `✗ ${c.shortError || c.error?.slice(0, 24) || '连接异常'}`}
                         </span>
                       );
                     })}
@@ -1128,6 +1138,7 @@ export default function ProfileView({
                 )}
               </div>
             )}
+          </div>
           </div>
         </div>
       </div>

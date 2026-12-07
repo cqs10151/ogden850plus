@@ -88,6 +88,9 @@ interface WordLookupState {
   phonetic: string;
   meaning: string;
   sentenceCn: string;
+  sentenceCnSource?: 'bilingual' | 'ai' | 'fallback';
+  aiContextMeaning?: string;
+  aiEngine?: 'groq' | 'deepseek-flash' | 'gemini';
   audioUrl?: string;
   loading: boolean;
   aiEnriching?: boolean;
@@ -733,7 +736,8 @@ export default function ReadingView({
     clickedWord: string,
     paragraphText: string,
     charOffset: number,
-    tokenKey: string
+    tokenKey: string,
+    pIndex?: number
   ) => {
     const cleanWord = clickedWord.replace(/^['’"-]+|['’"-]+$/g, '');
     if (!cleanWord) return;
@@ -744,6 +748,10 @@ export default function ReadingView({
     lookupAbortRef.current = controller;
 
     const sentence = extractSentenceAround(paragraphText, charOffset);
+    const existingParagraphZh =
+      typeof pIndex === 'number'
+        ? activeArticle?.paragraphs?.[pIndex]?.zh?.trim() || ''
+        : '';
     setSelectedTokenKey(tokenKey);
 
     const localQuick = lookupWordFromMap(cleanWord, combinedLocalWordMap);
@@ -755,10 +763,11 @@ export default function ReadingView({
       sentence,
       phonetic: localQuick?.phonetic || '',
       meaning: localQuick?.meaning || '',
-      sentenceCn: '',
+      sentenceCn: localQuick && existingParagraphZh ? existingParagraphZh : '',
+      sentenceCnSource: localQuick && existingParagraphZh ? 'bilingual' : undefined,
       source: localQuick ? 'local' : undefined,
       loading: !localQuick,
-      aiEnriching: Boolean(localQuick),
+      aiEnriching: Boolean(localQuick && !existingParagraphZh),
       added: false,
     });
 
@@ -812,18 +821,35 @@ export default function ReadingView({
     if (lookupAbortRef.current !== controller) return;
 
     if (instantData) {
+      const serverAuthoritative =
+        instantData.source === 'local' || instantData.source === 'ecdict';
+      if (serverAuthoritative && instantData.meaning) {
+        hasAuthoritativeMeaning = true;
+      }
+
       // Exact (word + sentence) AI context cache hit -> 0ms complete!
       if (instantData.hasAiContext && instantData.meaning) {
         setLookup((prev) => {
           if (!prev || prev.clickedWord !== cleanWord) return prev;
+          const keepLocalQuick = Boolean(localQuick?.meaning && !serverAuthoritative);
           return {
             ...prev,
-            baseForm: instantData.baseForm || prev.baseForm,
-            phonetic:
-              instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
-            meaning: instantData.meaning,
-            sentenceCn: instantData.sentenceCn || '',
-            source: instantData.source || 'cache',
+            baseForm: keepLocalQuick
+              ? prev.baseForm
+              : instantData.baseForm || prev.baseForm,
+            phonetic: keepLocalQuick
+              ? prev.phonetic || instantData.phonetic || `/${cleanWord.toLowerCase()}/`
+              : instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+            meaning: keepLocalQuick ? prev.meaning : instantData.meaning,
+            sentenceCn: instantData.sentenceCn || existingParagraphZh || prev.sentenceCn || '',
+            sentenceCnSource: instantData.sentenceCn
+              ? 'ai'
+              : existingParagraphZh
+              ? 'bilingual'
+              : prev.sentenceCnSource,
+            aiContextMeaning: instantData.aiContextMeaning || undefined,
+            aiEngine: instantData.aiEngine || undefined,
+            source: keepLocalQuick ? prev.source : instantData.source || 'cache',
             modelUsed: instantData.modelUsed,
             loading: false,
             aiEnriching: false,
@@ -834,22 +860,46 @@ export default function ReadingView({
       }
 
       if (instantData.meaning) {
-        hasAuthoritativeMeaning = true;
+        const hasAnyAuthoritative = hasAuthoritativeMeaning || Boolean(instantData.meaning);
+        const canSkipAiForBilingual = Boolean(hasAnyAuthoritative && existingParagraphZh);
         setLookup((prev) => {
           if (!prev || prev.clickedWord !== cleanWord) return prev;
+          const keepLocalQuick = Boolean(localQuick?.meaning && !serverAuthoritative);
           return {
             ...prev,
-            baseForm: instantData.baseForm || prev.baseForm,
-            phonetic:
-              instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
-            meaning: instantData.meaning,
-            source: instantData.source || prev.source || 'ecdict',
+            baseForm: keepLocalQuick ? prev.baseForm : instantData.baseForm || prev.baseForm,
+            phonetic: keepLocalQuick
+              ? prev.phonetic || instantData.phonetic || `/${cleanWord.toLowerCase()}/`
+              : instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+            meaning: keepLocalQuick ? prev.meaning : instantData.meaning,
+            sentenceCn: existingParagraphZh || prev.sentenceCn || '',
+            sentenceCnSource: existingParagraphZh ? 'bilingual' : prev.sentenceCnSource,
+            source: keepLocalQuick ? prev.source : instantData.source || prev.source || 'ecdict',
             loading: false,
-            aiEnriching: Boolean(instantData.hasAnyAi || sentence),
+            aiEnriching: !canSkipAiForBilingual && Boolean(instantData.hasAnyAi || sentence),
             error: undefined,
           };
         });
+
+        // If built-in / translated bilingual story already provides Chinese translation and local/ECDICT hit,
+        // skip redundant AI request to respond instantly and save API quota!
+        if (canSkipAiForBilingual) {
+          return;
+        }
       }
+    } else if (hasAuthoritativeMeaning && existingParagraphZh) {
+      // Even if instant endpoint failed, client local dictionary + bilingual paragraph already suffice
+      setLookup((prev) => {
+        if (!prev || prev.clickedWord !== cleanWord) return prev;
+        return {
+          ...prev,
+          sentenceCn: existingParagraphZh,
+          sentenceCnSource: 'bilingual',
+          loading: false,
+          aiEnriching: false,
+        };
+      });
+      return;
     }
 
     // 2. Background Phase: Fast AI contextual enrichment (Groq 4.5s -> DeepSeek 6s -> Gemini 4s)
@@ -880,25 +930,55 @@ export default function ReadingView({
 
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
-        const shouldUseNewMeaning = Boolean(
-          data.hasAiContext || !hasAuthoritativeMeaning
-        );
+        const serverAuthoritative =
+          data.source === 'local' || data.source === 'ecdict';
+        const lockedAuthoritative =
+          hasAuthoritativeMeaning ||
+          prev.source === 'local' ||
+          prev.source === 'ecdict';
+
+        // Never overwrite local Stage or ECDICT main meaning/phonetic/source with AI!
+        const nextMeaning = lockedAuthoritative
+          ? prev.meaning || data.meaning
+          : data.meaning || prev.meaning || `${cleanWord}（暂未获取到中文释义）`;
+        const nextSource = lockedAuthoritative
+          ? prev.source === 'local' || prev.source === 'ecdict'
+            ? prev.source
+            : serverAuthoritative
+            ? data.source
+            : prev.source
+          : data.source || prev.source;
+
+        const nextSentenceCn =
+          data.sentenceCn || prev.sentenceCn || existingParagraphZh || '';
+        const nextSentenceCnSource = data.sentenceCn
+          ? data.hasAiContext
+            ? 'ai'
+            : 'fallback'
+          : prev.sentenceCnSource || (existingParagraphZh ? 'bilingual' : undefined);
+
         return {
           ...prev,
-          baseForm: data.baseForm || prev.baseForm || cleanWord,
-          phonetic:
-            data.phonetic ||
-            prev.phonetic ||
-            `/${cleanWord.toLowerCase()}/`,
-          meaning: shouldUseNewMeaning
-            ? data.meaning || prev.meaning || `${cleanWord}（暂未获取到中文释义）`
-            : prev.meaning,
-          sentenceCn: data.sentenceCn || prev.sentenceCn || '',
+          baseForm: lockedAuthoritative
+            ? prev.baseForm || data.baseForm || cleanWord
+            : data.baseForm || prev.baseForm || cleanWord,
+          phonetic: lockedAuthoritative
+            ? prev.phonetic || data.phonetic || `/${cleanWord.toLowerCase()}/`
+            : data.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+          meaning: nextMeaning,
+          sentenceCn: nextSentenceCn,
+          sentenceCnSource: nextSentenceCnSource,
+          aiContextMeaning:
+            data.aiContextMeaning ||
+            (lockedAuthoritative && data.hasAiContext ? data.meaning : prev.aiContextMeaning),
+          aiEngine:
+            data.aiEngine ||
+            (!serverAuthoritative && data.hasAiContext ? data.source : prev.aiEngine),
           audioUrl: data.audioUrl || prev.audioUrl,
-          source: shouldUseNewMeaning ? data.source : prev.source,
+          source: nextSource,
           modelUsed: data.modelUsed || prev.modelUsed,
           aiFallbackUsed: Boolean(data.aiFallbackUsed),
-          warning: hasAuthoritativeMeaning ? undefined : data.warning,
+          warning: lockedAuthoritative ? undefined : data.warning,
           loading: false,
           aiEnriching: false,
           error: undefined,
@@ -915,15 +995,19 @@ export default function ReadingView({
       // If ECDICT or Stage 1~3 already rendered authoritative meaning, never overwrite it!
       if (hasAuthoritativeMeaning) {
         const sentCn =
-          sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
+          existingParagraphZh ||
+          (sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
             ? await translateClientFallback(sentence)
-            : '';
+            : '');
         if (lookupAbortRef.current !== controller) return;
         setLookup((prev) => {
           if (!prev || prev.clickedWord !== cleanWord) return prev;
           return {
             ...prev,
             sentenceCn: prev.sentenceCn || sentCn || '',
+            sentenceCnSource:
+              prev.sentenceCnSource ||
+              (existingParagraphZh ? 'bilingual' : sentCn ? 'fallback' : undefined),
             loading: false,
             aiEnriching: false,
           };
@@ -934,7 +1018,9 @@ export default function ReadingView({
       // Emergency client-side fallback only when both local Stage 1~3 and ECDICT missed
       const [wordCn, sentCn] = await Promise.all([
         translateClientFallback(cleanWord),
-        sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
+        existingParagraphZh
+          ? Promise.resolve(existingParagraphZh)
+          : sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
           ? translateClientFallback(sentence)
           : Promise.resolve(''),
       ]);
@@ -950,6 +1036,7 @@ export default function ReadingView({
             phonetic: prev.phonetic || `/${cleanWord.toLowerCase()}/`,
             meaning: wordCn,
             sentenceCn: sentCn || '',
+            sentenceCnSource: existingParagraphZh ? 'bilingual' : sentCn ? 'fallback' : undefined,
             source: 'public-api',
             warning: fallbackWarning,
             loading: false,
@@ -1045,7 +1132,7 @@ export default function ReadingView({
         <button
           key={tokenKey}
           type="button"
-          onClick={() => handleWordClick(wordToken, paragraphText, charOffset, tokenKey)}
+          onClick={() => handleWordClick(wordToken, paragraphText, charOffset, tokenKey, pIndex)}
           className={`inline rounded px-0.5 transition-colors cursor-pointer ${
             isSelected
               ? 'bg-natural-primary text-white font-semibold'
@@ -2017,20 +2104,26 @@ export default function ReadingView({
                 <>
                   <div>
                     <div className="flex items-center justify-between text-[10px] font-semibold text-natural-muted">
-                      <span>
-                        {lookup.source === 'groq'
-                          ? `AI 语境释义 (Groq 极速${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
-                          : lookup.source === 'deepseek-flash'
-                          ? `AI 语境释义 (deepseek-flash${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
-                          : lookup.source === 'gemini'
-                          ? `AI 语境释义 (Gemini${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
-                          : lookup.source === 'ecdict'
-                          ? 'ECDICT 本地权威词典'
-                          : lookup.source === 'local'
-                          ? '本地词库释义'
-                          : lookup.source === 'cache'
-                          ? '词库缓存释义'
-                          : '在线词典释义'}
+                      <span className="inline-flex items-center gap-1.5">
+                        {lookup.source === 'ecdict' ? (
+                          <span className="rounded bg-[#eef4e5] border border-natural-primary/25 px-1.5 py-0.5 text-[#35461b]">
+                            本地 ECDICT 词典
+                          </span>
+                        ) : lookup.source === 'local' ? (
+                          <span className="rounded bg-[#eef4e5] border border-natural-primary/25 px-1.5 py-0.5 text-[#35461b]">
+                            本地词库
+                          </span>
+                        ) : lookup.source === 'groq' ? (
+                          `AI 语境释义 (Groq 极速${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                        ) : lookup.source === 'deepseek-flash' ? (
+                          `AI 语境释义 (deepseek-flash${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                        ) : lookup.source === 'gemini' ? (
+                          `AI 语境释义 (Gemini${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                        ) : lookup.source === 'cache' ? (
+                          '词库缓存释义'
+                        ) : (
+                          '在线词典释义'
+                        )}
                       </span>
                       {(lookup.loading || lookup.aiEnriching) && (
                         <span className="inline-flex items-center gap-1 text-natural-primary">
@@ -2039,15 +2132,38 @@ export default function ReadingView({
                         </span>
                       )}
                     </div>
-                    <p className="text-sm font-bold text-natural-dark mt-0.5 whitespace-pre-line">
+                    <p className="text-sm font-bold text-natural-dark mt-1 whitespace-pre-line">
                       {lookup.meaning}
                     </p>
                   </div>
 
-                  <div className="rounded-xl bg-natural-light/35 border border-natural-border/30 p-2.5 text-xs space-y-1">
+                  {/* Independent AI / Bilingual Sentence Context Section */}
+                  <div className="rounded-xl bg-natural-light/35 border border-natural-border/30 p-2.5 text-xs space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-semibold text-natural-muted">
+                      <span>原句语境简析与中文翻译</span>
+                      <span>
+                        {lookup.sentenceCnSource === 'bilingual'
+                          ? '双语原文'
+                          : lookup.aiEngine === 'groq'
+                          ? 'Groq'
+                          : lookup.aiEngine === 'deepseek-flash'
+                          ? 'DeepSeek'
+                          : lookup.aiEngine === 'gemini'
+                          ? 'Gemini'
+                          : lookup.sentenceCnSource === 'ai'
+                          ? 'AI 语境'
+                          : ''}
+                      </span>
+                    </div>
                     <p className="text-natural-dark font-medium leading-relaxed">
                       {lookup.sentence}
                     </p>
+                    {lookup.aiContextMeaning &&
+                      (lookup.source === 'local' || lookup.source === 'ecdict') && (
+                        <p className="text-[11px] font-semibold text-natural-primary">
+                          语境简析：{lookup.aiContextMeaning}
+                        </p>
+                      )}
                     {lookup.sentenceCn && (
                       <p className="text-natural-muted italic">{lookup.sentenceCn}</p>
                     )}
