@@ -29,11 +29,23 @@ import {
   LevelChunkSizeSetting,
   ShareScope,
   Stage4Mode,
+  TtsVoice,
   Word,
 } from '../types';
 import DailyLoopPanel from './DailyLoopPanel';
 import { usePWAInstall } from '../hooks/usePWAInstall';
-import { LEVEL_CHUNK_PRESETS, resolveLevelChunkSize } from '../utils/dailyLoop';
+import {
+  DEFAULT_TTS_VOICE,
+  LEVEL_CHUNK_PRESETS,
+  TTS_VOICE_OPTIONS,
+  resolveLevelChunkSize,
+} from '../utils/dailyLoop';
+import {
+  speak,
+  subscribeAudioStatus,
+  setPreferredTtsVoice,
+  type AudioEngineStatus,
+} from '../utils/audio';
 
 export type BackupRestoreStrategy = 'overwrite' | 'merge';
 
@@ -97,6 +109,16 @@ export default function ProfileView({
     ok: boolean;
     message: string;
   } | null>(null);
+  const [previewingVoice, setPreviewingVoice] = useState(false);
+  const [ttsBackendReady, setTtsBackendReady] = useState<boolean | null>(null);
+  const [isOnline, setIsOnline] = useState(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [audioStatus, setAudioStatus] = useState<AudioEngineStatus>({
+    activeEngine: 'idle',
+    isPlaying: false,
+    lastVoice: dailySettings.ttsVoice || DEFAULT_TTS_VOICE,
+  });
 
   useEffect(() => {
     setGoalInput(String(dailySettings.dailyNewWordGoal));
@@ -126,6 +148,36 @@ export default function ProfileView({
     };
   }, []);
 
+  useEffect(() => {
+    const unsubscribe = subscribeAudioStatus((status) => {
+      setAudioStatus(status);
+    });
+
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    let active = true;
+    fetch('/api/tts/status')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (active) {
+          setTtsBackendReady(Boolean(data?.ok));
+        }
+      })
+      .catch(() => {
+        if (active) setTtsBackendReady(false);
+      });
+
+    return () => {
+      active = false;
+      unsubscribe();
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
+
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showIOSGuide, setShowIOSGuide] = useState(false);
 
@@ -142,6 +194,7 @@ export default function ProfileView({
 
   const soundEnabled = dailySettings.soundEnabled ?? true;
   const stage4Mode: Stage4Mode = dailySettings.stage4Mode === 'cloze' ? 'cloze' : 'tiles';
+  const activeTtsVoice: TtsVoice = dailySettings.ttsVoice || DEFAULT_TTS_VOICE;
   const levelChunkSetting: LevelChunkSizeSetting = dailySettings.levelChunkSize ?? 'follow_daily';
   const effectiveChunkSize = resolveLevelChunkSize(dailySettings);
   const stage2 = customStages.find((s) => s.id === 'stage-2');
@@ -166,6 +219,27 @@ export default function ProfileView({
     onUpdateSettings({ geminiModel: trimmed });
     setModelSavedMsg(true);
     setTimeout(() => setModelSavedMsg(false), 2000);
+  };
+
+  const handleSelectTtsVoice = (voiceId: TtsVoice) => {
+    setPreferredTtsVoice(voiceId);
+    onUpdateSettings({ ttsVoice: voiceId });
+    setGoalSavedMsg(true);
+    setTimeout(() => setGoalSavedMsg(false), 2000);
+  };
+
+  const handlePreviewCurrentVoice = async () => {
+    const preset =
+      TTS_VOICE_OPTIONS.find((v) => v.id === activeTtsVoice) || TTS_VOICE_OPTIONS[0];
+    setPreviewingVoice(true);
+    try {
+      await speak(preset.sampleText, 0.95, {
+        voice: activeTtsVoice,
+        forceTts: true,
+      });
+    } finally {
+      setPreviewingVoice(false);
+    }
   };
 
   const handleTestConnection = async () => {
@@ -476,6 +550,90 @@ export default function ProfileView({
               >
                 核心词挖空
               </button>
+            </div>
+          </div>
+
+          <hr className="border-natural-light" />
+
+          {/* Pronunciation Voice / Accent Selector */}
+          <div className="space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-bold text-natural-dark">发音口音 / 音色选择</p>
+                <p className="text-[11px] text-natural-muted mt-0.5">
+                  单词优先真人词典音频，例句与文章使用 Edge Neural 神经语音
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={previewingVoice}
+                onClick={handlePreviewCurrentVoice}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-natural-primary/40 bg-natural-light/50 px-3 py-1.5 text-xs font-semibold text-natural-dark hover:bg-natural-light transition-colors disabled:opacity-60 cursor-pointer"
+              >
+                {previewingVoice ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-natural-primary" />
+                    试听中...
+                  </>
+                ) : (
+                  <>
+                    <Volume2 className="h-3.5 w-3.5 text-natural-primary" />
+                    试听当前音色
+                  </>
+                )}
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2">
+              {TTS_VOICE_OPTIONS.map((opt) => {
+                const selected = activeTtsVoice === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleSelectTtsVoice(opt.id)}
+                    className={`flex flex-col items-start rounded-2xl border px-3 py-2.5 text-left transition-all cursor-pointer ${
+                      selected
+                        ? 'border-natural-primary bg-[#f3f6ec] shadow-xs'
+                        : 'border-natural-border/50 bg-natural-light/25 hover:border-natural-primary/50 hover:bg-natural-light/50'
+                    }`}
+                  >
+                    <span
+                      className={`text-xs font-bold ${
+                        selected ? 'text-natural-dark' : 'text-natural-text'
+                      }`}
+                    >
+                      {opt.label}
+                    </span>
+                    <span className="mt-0.5 text-[10px] font-mono text-natural-muted">
+                      {opt.accentLabel}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Live Audio Engine Status Hint */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-natural-light/35 border border-natural-border/30 px-3 py-2 text-[11px]">
+              <span className="font-semibold text-natural-dark">
+                语音引擎状态：
+                {!isOnline || ttsBackendReady === false
+                  ? '离线 / 降级浏览器语音兜底'
+                  : audioStatus.activeEngine === 'speech-synthesis'
+                  ? '当前已降级为浏览器自然语音兜底'
+                  : '在线（真人词典 + Edge Neural TTS）'}
+              </span>
+              <span className="font-mono text-[10px] text-natural-muted">
+                {audioStatus.activeEngine === 'edge-neural'
+                  ? '最近播放：Edge Neural'
+                  : audioStatus.activeEngine === 'dictionary-audio'
+                  ? '最近播放：真人词典 MP3'
+                  : audioStatus.activeEngine === 'speech-synthesis'
+                  ? '最近播放：浏览器兜底'
+                  : ttsBackendReady
+                  ? '后端缓存就绪'
+                  : '三层容灾就绪'}
+              </span>
             </div>
           </div>
 

@@ -51,6 +51,7 @@ import {
 } from './utils/fsrs';
 import {
   DEFAULT_DAILY_SETTINGS,
+  DEFAULT_TTS_VOICE,
   getLocalDateKey,
   getEmptyDailyLog,
   getTodayLog,
@@ -60,6 +61,7 @@ import {
   resolveLevelChunkSize,
 } from './utils/dailyLoop';
 import { sanitizeCustomStages } from './utils/wordbookImport';
+import { setPreferredTtsVoice, stopAllAudio } from './utils/audio';
 import {
   playCorrectSound,
   playCycleCompleteSound,
@@ -164,13 +166,13 @@ export default function App() {
     }
   };
 
+  // Keep global audio engine in sync with user's preferred accent/voice
+  useEffect(() => {
+    setPreferredTtsVoice(dailySettings.ttsVoice || DEFAULT_TTS_VOICE);
+  }, [dailySettings.ttsVoice]);
+
   const stopAllSpeech = () => {
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const synth = window.speechSynthesis;
-      if (synth.speaking || synth.pending) {
-        synth.cancel();
-      }
-    }
+    stopAllAudio();
   };
 
   // Sync state with server and backup to localStorage
@@ -856,6 +858,7 @@ export default function App() {
   };
 
   const handleSwitchMode = (nextMode: LearningMode) => {
+    stopAllAudio();
     setNowTick(Date.now());
     setLevelCompletionNotice(null);
     setMode(nextMode);
@@ -1819,6 +1822,7 @@ export default function App() {
               <ReadingView
                 username={username}
                 geminiModel={dailySettings.geminiModel || 'gemini-flash-latest'}
+                ttsVoice={dailySettings.ttsVoice || DEFAULT_TTS_VOICE}
                 activeStageId={activeStageId}
                 todayReadingDone={Boolean(dailyLogs[getLocalDateKey()]?.readingDone)}
                 readingHistory={readingHistory}

@@ -31,11 +31,18 @@ import {
   ReadingRecord,
   ShareScope,
   StoryParagraph,
+  TtsVoice,
   Word,
 } from '../types';
 import { WORDS } from '../data/words';
 import { BUILTIN_STORIES } from '../data/builtinStories';
-import { speak, fetchWordDetails } from '../utils/audio';
+import {
+  speak,
+  fetchWordDetails,
+  stopAllAudio,
+  preloadTtsAudio,
+  setActiveAudioPlaybackRate,
+} from '../utils/audio';
 import { getLocalDateKey } from '../utils/dailyLoop';
 
 export interface AddReadingWordPayload {
@@ -49,6 +56,7 @@ export interface AddReadingWordPayload {
 interface ReadingViewProps {
   username: string;
   geminiModel?: string;
+  ttsVoice?: TtsVoice;
   activeStageId: string;
   todayReadingDone: boolean;
   readingHistory: ReadingRecord[];
@@ -232,6 +240,7 @@ function formatSavedTime(iso: string): string {
 export default function ReadingView({
   username,
   geminiModel = 'gemini-flash-latest',
+  ttsVoice = 'en-US-AriaNeural',
   activeStageId,
   todayReadingDone,
   readingHistory,
@@ -287,6 +296,7 @@ export default function ReadingView({
   const [activeSentenceIdx, setActiveSentenceIdx] = useState<number | null>(null);
   const speechSessionRef = useRef(0);
   const speechRateRef = useRef<SpeechRate>(1.0);
+  const sentenceRefs = useRef<Record<number, HTMLSpanElement | null>>({});
   const lookupAbortRef = useRef<AbortController | null>(null);
   const translateAbortRef = useRef<AbortController | null>(null);
   const prevUsernameRef = useRef(username);
@@ -320,12 +330,7 @@ export default function ReadingView({
 
   const stopReadAloud = useCallback(() => {
     speechSessionRef.current += 1;
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      const synth = window.speechSynthesis;
-      if (synth.speaking || synth.pending) {
-        synth.cancel();
-      }
-    }
+    stopAllAudio();
     setSpeechStatus('idle');
     setActiveSentenceIdx(null);
   }, []);
@@ -358,12 +363,7 @@ export default function ReadingView({
       speechSessionRef.current += 1;
       lookupAbortRef.current?.abort();
       translateAbortRef.current?.abort();
-      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        const synth = window.speechSynthesis;
-        if (synth.speaking || synth.pending) {
-          synth.cancel();
-        }
-      }
+      stopAllAudio();
     };
   }, []);
 
@@ -400,79 +400,71 @@ export default function ReadingView({
     return { paragraphSentences: perParagraph, allSentences: flat };
   }, [activeArticle]);
 
+  // Smoothly keep the currently highlighted sentence in view during playback
+  useEffect(() => {
+    if (speechStatus !== 'playing' || activeSentenceIdx === null) return;
+    const el = sentenceRefs.current[activeSentenceIdx];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+    }
+  }, [activeSentenceIdx, speechStatus]);
+
   const speakFromSentence = useCallback(
-    (startIdx: number, rate: SpeechRate) => {
-      if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
-      if (allSentences.length === 0) return;
+    async (startIdx: number, rate: SpeechRate) => {
+      if (typeof window === 'undefined' || allSentences.length === 0) return;
 
       const sessionId = ++speechSessionRef.current;
-      const synth = window.speechSynthesis;
-      if (synth.speaking || synth.pending) {
-        synth.cancel();
-      }
+      stopAllAudio();
+      speechRateRef.current = rate;
       setSpeechStatus('playing');
 
-      const voices = window.speechSynthesis.getVoices();
-      const usVoice =
-        voices.find((v) => v.lang === 'en-US' && v.name.includes('Google')) ||
-        voices.find((v) => v.lang.startsWith('en-US')) ||
-        voices.find((v) => v.lang.startsWith('en'));
+      const clampedStart = Math.max(0, Math.min(startIdx, allSentences.length - 1));
 
-      const playIdx = (idx: number) => {
+      for (let idx = clampedStart; idx < allSentences.length; idx++) {
         if (speechSessionRef.current !== sessionId) return;
-        if (idx >= allSentences.length) {
-          setSpeechStatus('idle');
-          setActiveSentenceIdx(null);
-          return;
-        }
 
         const chunk = allSentences[idx];
         const spokenText = chunk.text.trim();
-        if (!spokenText) {
-          playIdx(idx + 1);
-          return;
-        }
+        if (!spokenText) continue;
 
         setActiveSentenceIdx(chunk.globalIdx);
-        const utterance = new SpeechSynthesisUtterance(spokenText);
-        utterance.lang = 'en-US';
-        utterance.rate = rate;
-        if (usVoice) utterance.voice = usVoice;
 
-        utterance.onend = () => {
-          if (speechSessionRef.current !== sessionId) return;
-          playIdx(idx + 1);
-        };
-        utterance.onerror = () => {
-          if (speechSessionRef.current !== sessionId) return;
-          setSpeechStatus('idle');
-          setActiveSentenceIdx(null);
-        };
+        // Silently preload sentence N+1 while sentence N is playing
+        for (let next = idx + 1; next < allSentences.length; next++) {
+          const nextText = allSentences[next].text.trim();
+          if (nextText) {
+            void preloadTtsAudio(nextText, ttsVoice);
+            break;
+          }
+        }
 
-        window.speechSynthesis.speak(utterance);
-      };
+        await speak(spokenText, speechRateRef.current, {
+          voice: ttsVoice,
+          forceTts: true,
+        });
 
-      playIdx(Math.max(0, Math.min(startIdx, allSentences.length - 1)));
+        if (speechSessionRef.current !== sessionId) return;
+      }
+
+      if (speechSessionRef.current === sessionId) {
+        setSpeechStatus('idle');
+        setActiveSentenceIdx(null);
+      }
     },
-    [allSentences]
+    [allSentences, ttsVoice]
   );
 
   const handleTogglePlayPause = () => {
     if (allSentences.length === 0) return;
     if (speechStatus === 'playing') {
       speechSessionRef.current += 1;
-      if ('speechSynthesis' in window) {
-        const synth = window.speechSynthesis;
-        if (synth.speaking || synth.pending) {
-          synth.cancel();
-        }
-      }
+      stopAllAudio();
       setSpeechStatus('paused');
     } else if (speechStatus === 'paused') {
       const resumeIdx = activeSentenceIdx ?? 0;
-      speakFromSentence(resumeIdx, speechRateRef.current);
+      void speakFromSentence(resumeIdx, speechRateRef.current);
     } else {
-      speakFromSentence(0, speechRateRef.current);
+      void speakFromSentence(0, speechRateRef.current);
     }
   };
 
@@ -480,8 +472,11 @@ export default function ReadingView({
     setSpeechRate(nextRate);
     speechRateRef.current = nextRate;
     if (speechStatus === 'playing') {
-      const currentIdx = activeSentenceIdx ?? 0;
-      speakFromSentence(currentIdx, nextRate);
+      const updatedLive = setActiveAudioPlaybackRate(nextRate);
+      if (!updatedLive) {
+        const currentIdx = activeSentenceIdx ?? 0;
+        void speakFromSentence(currentIdx, nextRate);
+      }
     }
   };
 
@@ -861,12 +856,10 @@ export default function ReadingView({
   const handleSpeakLookup = () => {
     if (!lookup) return;
     stopReadAloud();
-    if (lookup.audioUrl) {
-      const audio = new Audio(lookup.audioUrl);
-      audio.play().catch(() => speak(lookup.clickedWord));
-    } else {
-      speak(lookup.clickedWord);
-    }
+    void speak(lookup.clickedWord, 0.95, {
+      voice: ttsVoice,
+      audioUrl: lookup.audioUrl,
+    });
   };
 
   const handleAddLookupToFSRS = () => {
@@ -972,6 +965,13 @@ export default function ReadingView({
       return (
         <span
           key={`sent-${chunk.globalIdx}`}
+          ref={(el) => {
+            if (el) {
+              sentenceRefs.current[chunk.globalIdx] = el;
+            } else {
+              delete sentenceRefs.current[chunk.globalIdx];
+            }
+          }}
           className={`transition-colors duration-200 ${
             isActiveSentence
               ? 'bg-[#f4f1de] ring-1 ring-natural-primary/35 rounded-lg px-1 -mx-0.5'

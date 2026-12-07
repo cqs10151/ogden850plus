@@ -18,13 +18,8 @@ export default function WordStudy({ word, onNext, onSkipKnown }: WordStudyProps)
   const touchStartY = useRef(0);
 
   const handleSpeak = useCallback(() => {
-    if (details?.audioUrl) {
-      const audio = new Audio(details.audioUrl);
-      audio.play().catch(() => speak(word.word));
-    } else {
-      speak(word.word);
-    }
-  }, [details, word.word]);
+    void speak(word.word);
+  }, [word.word]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {

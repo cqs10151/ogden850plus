@@ -1,6 +1,40 @@
-import type { DailyLog, DailySettings, LevelChunkSizeSetting } from '../types';
+import type { DailyLog, DailySettings, LevelChunkSizeSetting, TtsVoice } from '../types';
 
 export const LEVEL_CHUNK_PRESETS: readonly number[] = [10, 15, 20, 30, 50];
+
+export const DEFAULT_TTS_VOICE: TtsVoice = 'en-US-AriaNeural';
+
+export const TTS_VOICE_OPTIONS: ReadonlyArray<{
+  id: TtsVoice;
+  label: string;
+  accentLabel: string;
+  sampleText: string;
+}> = [
+  {
+    id: 'en-US-AriaNeural',
+    label: '美音女声 Aria',
+    accentLabel: 'US · 清晰温柔',
+    sampleText: 'Learning a few words every day builds lasting confidence.',
+  },
+  {
+    id: 'en-US-GuyNeural',
+    label: '美音男声 Guy',
+    accentLabel: 'US · 沉稳自然',
+    sampleText: 'Learning a few words every day builds lasting confidence.',
+  },
+  {
+    id: 'en-GB-SoniaNeural',
+    label: '英音女声 Sonia',
+    accentLabel: 'UK · 优雅标准',
+    sampleText: 'Learning a few words every day builds lasting confidence.',
+  },
+  {
+    id: 'en-GB-RyanNeural',
+    label: '英音男声 Ryan',
+    accentLabel: 'UK · 醇厚地道',
+    sampleText: 'Learning a few words every day builds lasting confidence.',
+  },
+];
 
 export const DEFAULT_DAILY_SETTINGS: DailySettings = {
   dailyNewWordGoal: 15,
@@ -8,6 +42,7 @@ export const DEFAULT_DAILY_SETTINGS: DailySettings = {
   soundEnabled: true,
   stage4Mode: 'tiles',
   geminiModel: 'gemini-flash-latest',
+  ttsVoice: DEFAULT_TTS_VOICE,
 };
 
 export function resolveLevelChunkSize(settings?: DailySettings): number {
@@ -147,12 +182,16 @@ export function sanitizeDailySettings(raw: unknown): DailySettings {
     typeof r.geminiModel === 'string' && r.geminiModel.trim()
       ? r.geminiModel.trim()
       : 'gemini-flash-latest';
+  const validVoice = TTS_VOICE_OPTIONS.some((v) => v.id === r.ttsVoice)
+    ? (r.ttsVoice as TtsVoice)
+    : DEFAULT_TTS_VOICE;
   return {
     dailyNewWordGoal: !isNaN(goal) && goal >= 1 && goal <= 200 ? Math.round(goal) : 15,
     levelChunkSize,
     soundEnabled,
     stage4Mode,
     geminiModel,
+    ttsVoice: validVoice,
   };
 }
 

@@ -61,6 +61,12 @@ export interface SerializedFSRSCard {
 
 export type Stage4Mode = 'tiles' | 'cloze';
 
+export type TtsVoice =
+  | 'en-US-AriaNeural'
+  | 'en-US-GuyNeural'
+  | 'en-GB-SoniaNeural'
+  | 'en-GB-RyanNeural';
+
 export type LevelChunkSizeSetting = 'follow_daily' | 10 | 15 | 20 | 30 | 50;
 
 export interface DailySettings {
@@ -69,6 +75,7 @@ export interface DailySettings {
   soundEnabled?: boolean;
   stage4Mode?: Stage4Mode;
   geminiModel?: string;
+  ttsVoice?: TtsVoice;
 }
 
 export interface DailyLog {

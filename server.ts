@@ -3,14 +3,27 @@ import express from "express";
 import http from "http";
 import path from "path";
 import fs from "fs";
+import crypto from "crypto";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
+import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { WORDS } from "./src/data/words";
 
 const app = express();
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), "users_db.json");
 const SHARED_DB_FILE = path.join(process.cwd(), "shared_resources.json");
+const AUDIO_CACHE_DIR = path.resolve(process.cwd(), "audio_cache");
+const MAX_AUDIO_CACHE_FILES = 3000;
+const TTS_TIMEOUT_MS = 8000;
+const MAX_TTS_TEXT_LENGTH = 1500;
+const DEFAULT_TTS_VOICE = "en-US-AriaNeural";
+const ALLOWED_TTS_VOICES = new Set([
+  "en-US-AriaNeural",
+  "en-US-GuyNeural",
+  "en-GB-SoniaNeural",
+  "en-GB-RyanNeural",
+]);
 
 app.use(express.json({ limit: "15mb" }));
 
@@ -340,6 +353,11 @@ function normalizeUserRecord(user: any, username: string) {
               user.dailySettings.geminiModel.trim()
                 ? user.dailySettings.geminiModel.trim()
                 : "gemini-flash-latest",
+            ttsVoice:
+              typeof user.dailySettings.ttsVoice === "string" &&
+              ALLOWED_TTS_VOICES.has(user.dailySettings.ttsVoice)
+                ? user.dailySettings.ttsVoice
+                : DEFAULT_TTS_VOICE,
           }
         : {
             dailyNewWordGoal: 15,
@@ -347,6 +365,7 @@ function normalizeUserRecord(user: any, username: string) {
             soundEnabled: true,
             stage4Mode: "tiles",
             geminiModel: "gemini-flash-latest",
+            ttsVoice: DEFAULT_TTS_VOICE,
           },
     dailyLogs: user?.dailyLogs && typeof user.dailyLogs === "object" ? user.dailyLogs : {},
     customStages: Array.isArray(user?.customStages) ? user.customStages : [],
@@ -2309,6 +2328,312 @@ Return strict JSON with keys:
     console.error("Lookup-word fatal error:", err);
     const { status, message } = formatGeminiError(err, "语境查词失败，请稍后重试。");
     res.status(status).json({ error: message });
+  }
+});
+
+// ============================================================================
+// Edge Neural TTS Engine + Local Disk Cache (GET & POST /api/tts)
+// ============================================================================
+const inFlightTtsMap = new Map<string, Promise<Buffer>>();
+let isEvictingAudioCache = false;
+
+function ensureAudioCacheDir() {
+  if (!fs.existsSync(AUDIO_CACHE_DIR)) {
+    fs.mkdirSync(AUDIO_CACHE_DIR, { recursive: true });
+  }
+}
+
+function escapeXmlForTts(input: string): string {
+  // Strip control characters not allowed in XML 1.0, then escape SSML reserved characters
+  return input
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;")
+    .trim();
+}
+
+function getTtsCacheKey(voice: string, text: string): string {
+  return crypto.createHash("sha256").update(`${voice}\n${text}`, "utf8").digest("hex");
+}
+
+function getSafeAudioCachePath(hash: string): string {
+  if (!/^[a-f0-9]{64}$/.test(hash)) {
+    throw new Error("Invalid TTS cache key");
+  }
+  const resolved = path.resolve(AUDIO_CACHE_DIR, `${hash}.mp3`);
+  if (!resolved.startsWith(AUDIO_CACHE_DIR + path.sep)) {
+    throw new Error("Path traversal blocked for audio cache");
+  }
+  return resolved;
+}
+
+async function evictOldAudioCacheIfNeeded(): Promise<void> {
+  if (isEvictingAudioCache) return;
+  isEvictingAudioCache = true;
+  try {
+    ensureAudioCacheDir();
+    const entries = await fs.promises.readdir(AUDIO_CACHE_DIR);
+    const mp3Files = entries.filter((name) => name.endsWith(".mp3"));
+    if (mp3Files.length <= MAX_AUDIO_CACHE_FILES) return;
+
+    const statsList = await Promise.all(
+      mp3Files.map(async (name) => {
+        const fullPath = path.resolve(AUDIO_CACHE_DIR, name);
+        if (!fullPath.startsWith(AUDIO_CACHE_DIR + path.sep)) return null;
+        try {
+          const st = await fs.promises.stat(fullPath);
+          return { fullPath, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+    );
+
+    const valid = statsList.filter((item): item is { fullPath: string; mtimeMs: number } => Boolean(item));
+    if (valid.length <= MAX_AUDIO_CACHE_FILES) return;
+
+    valid.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const deleteCount = valid.length - MAX_AUDIO_CACHE_FILES + 50;
+    const toDelete = valid.slice(0, Math.min(deleteCount, valid.length));
+    await Promise.all(
+      toDelete.map((item) => fs.promises.unlink(item.fullPath).catch(() => {}))
+    );
+  } catch (err) {
+    console.warn("Audio cache eviction error:", err);
+  } finally {
+    isEvictingAudioCache = false;
+  }
+}
+
+async function synthesizeEdgeTtsMp3(text: string, voice: string): Promise<Buffer> {
+  const escaped = escapeXmlForTts(text);
+  if (!escaped) {
+    throw new Error("Empty text after sanitization");
+  }
+
+  const tts = new MsEdgeTTS({
+    connectionTimeoutMs: 6500,
+    synthesisTimeoutMs: 7000,
+  });
+
+  let audioStream: NodeJS.ReadableStream | null = null;
+  let metadataStream: NodeJS.ReadableStream | null = null;
+  let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+  try {
+    const buffer = await new Promise<Buffer>((resolve, reject) => {
+      let settled = false;
+      const finishError = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        if (timeoutId) clearTimeout(timeoutId);
+        try {
+          (audioStream as any)?.destroy?.();
+          (metadataStream as any)?.destroy?.();
+        } catch {
+          // ignore stream cleanup errors
+        }
+        reject(err instanceof Error ? err : new Error(String(err || "TTS synthesis failed")));
+      };
+
+      timeoutId = setTimeout(() => {
+        const timeoutErr = new Error("Edge TTS synthesis timed out after 8s");
+        (timeoutErr as any).code = "TTS_TIMEOUT";
+        finishError(timeoutErr);
+      }, TTS_TIMEOUT_MS);
+
+      (async () => {
+        try {
+          await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+          if (settled) return;
+
+          const streamResult = tts.toStream(escaped);
+          audioStream = streamResult.audioStream;
+          metadataStream = streamResult.metadataStream;
+
+          if (metadataStream) {
+            metadataStream.on("error", () => {
+              // Prevent unhandled metadataStream error from crashing Node process
+            });
+            metadataStream.resume();
+          }
+
+          const chunks: Buffer[] = [];
+          audioStream.on("data", (chunk: Buffer | Uint8Array) => {
+            if (settled) return;
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          audioStream.on("error", (streamErr: unknown) => {
+            finishError(streamErr);
+          });
+          audioStream.on("end", () => {
+            if (settled) return;
+            settled = true;
+            if (timeoutId) clearTimeout(timeoutId);
+            const combined = Buffer.concat(chunks);
+            if (combined.length === 0) {
+              reject(new Error("Edge TTS returned empty audio stream"));
+              return;
+            }
+            resolve(combined);
+          });
+        } catch (err) {
+          finishError(err);
+        }
+      })();
+    });
+
+    return buffer;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
+    try {
+      tts.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+async function getOrCreateTtsAudio(
+  text: string,
+  voice: string
+): Promise<{ buffer?: Buffer; cachePath: string; cacheHit: boolean }> {
+  ensureAudioCacheDir();
+  const hash = getTtsCacheKey(voice, text);
+  const cachePath = getSafeAudioCachePath(hash);
+
+  try {
+    const stat = await fs.promises.stat(cachePath);
+    if (stat.isFile() && stat.size > 0) {
+      return { cachePath, cacheHit: true };
+    }
+  } catch {
+    // Cache miss
+  }
+
+  let pending = inFlightTtsMap.get(hash);
+  if (!pending) {
+    pending = (async () => {
+      const audioBuffer = await synthesizeEdgeTtsMp3(text, voice);
+      const tmpPath = path.resolve(
+        AUDIO_CACHE_DIR,
+        `${hash}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+      );
+      if (!tmpPath.startsWith(AUDIO_CACHE_DIR + path.sep)) {
+        throw new Error("Invalid temporary cache path");
+      }
+      try {
+        await fs.promises.writeFile(tmpPath, audioBuffer);
+        await fs.promises.rename(tmpPath, cachePath);
+        void evictOldAudioCacheIfNeeded();
+      } catch (writeErr) {
+        await fs.promises.unlink(tmpPath).catch(() => {});
+        console.warn("Failed to persist TTS disk cache:", writeErr);
+      }
+      return audioBuffer;
+    })().finally(() => {
+      inFlightTtsMap.delete(hash);
+    });
+    inFlightTtsMap.set(hash, pending);
+  }
+
+  const buffer = await pending;
+  return { buffer, cachePath, cacheHit: false };
+}
+
+async function handleTtsRequest(req: express.Request, res: express.Response) {
+  try {
+    const rawText = req.method === "GET" ? req.query.text : req.body?.text;
+    const rawVoice = req.method === "GET" ? req.query.voice : req.body?.voice;
+
+    const normalizedText =
+      typeof rawText === "string"
+        ? rawText.replace(/\s+/g, " ").trim()
+        : "";
+    if (!normalizedText) {
+      return res.status(400).json({ error: "缺少需要朗读的 text 参数" });
+    }
+    if (normalizedText.length > MAX_TTS_TEXT_LENGTH) {
+      return res.status(400).json({
+        error: `单次朗读文本过长（最多 ${MAX_TTS_TEXT_LENGTH} 字符）`,
+      });
+    }
+
+    const requestedVoice =
+      typeof rawVoice === "string" && rawVoice.trim()
+        ? rawVoice.trim()
+        : DEFAULT_TTS_VOICE;
+    if (!ALLOWED_TTS_VOICES.has(requestedVoice)) {
+      return res.status(400).json({
+        error: "不支持的语音音色参数",
+        allowedVoices: Array.from(ALLOWED_TTS_VOICES),
+      });
+    }
+
+    const result = await getOrCreateTtsAudio(normalizedText, requestedVoice);
+    res.setHeader("Content-Type", "audio/mpeg");
+    res.setHeader("Cache-Control", "public, max-age=2592000, immutable");
+    res.setHeader("X-TTS-Voice", requestedVoice);
+    res.setHeader("X-TTS-Cache", result.cacheHit ? "HIT" : "MISS");
+
+    if (result.cacheHit) {
+      const stat = await fs.promises.stat(result.cachePath);
+      res.setHeader("Content-Length", String(stat.size));
+      const readStream = fs.createReadStream(result.cachePath);
+      readStream.on("error", (streamErr) => {
+        console.error("Error streaming cached TTS audio:", streamErr);
+        if (!res.headersSent) {
+          res.status(500).json({ error: "读取语音缓存失败" });
+        } else {
+          res.end();
+        }
+      });
+      readStream.pipe(res);
+      return;
+    }
+
+    if (!result.buffer || result.buffer.length === 0) {
+      return res.status(502).json({ error: "语音合成返回空音频" });
+    }
+    res.setHeader("Content-Length", String(result.buffer.length));
+    return res.send(result.buffer);
+  } catch (err: any) {
+    console.error("TTS endpoint error:", err?.message || err);
+    const isTimeout = err?.code === "TTS_TIMEOUT" || /timed out/i.test(err?.message || "");
+    if (!res.headersSent) {
+      res.status(isTimeout ? 504 : 502).json({
+        error: isTimeout
+          ? "Edge Neural TTS 合成超时（8秒）"
+          : err?.message || "Edge Neural TTS 服务暂不可用",
+        code: isTimeout ? "TTS_TIMEOUT" : "TTS_SYNTHESIS_FAILED",
+      });
+    }
+  }
+}
+
+app.get("/api/tts", handleTtsRequest);
+app.post("/api/tts", handleTtsRequest);
+
+app.get("/api/tts/status", async (_req, res) => {
+  try {
+    ensureAudioCacheDir();
+    const files = await fs.promises.readdir(AUDIO_CACHE_DIR);
+    const cachedFiles = files.filter((f) => f.endsWith(".mp3")).length;
+    res.json({
+      ok: true,
+      engine: "msedge-tts",
+      voices: Array.from(ALLOWED_TTS_VOICES),
+      cachedFiles,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      ok: false,
+      engine: "msedge-tts",
+      error: err?.message || "Failed to inspect audio cache",
+    });
   }
 });
 

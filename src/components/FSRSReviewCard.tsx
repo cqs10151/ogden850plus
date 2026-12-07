@@ -96,16 +96,11 @@ export default function FSRSReviewCard({
   }, [revealed, onRate]);
 
   const handleSpeakWord = () => {
-    if (details?.audioUrl) {
-      const audio = new Audio(details.audioUrl);
-      audio.play().catch(() => speak(word.word));
-    } else {
-      speak(word.word);
-    }
+    void speak(word.word);
   };
 
   const handleSpeakSentence = () => {
-    speak(word.en_example, 0.9);
+    void speak(word.en_example, 0.9);
   };
 
   const renderHighlightedSentence = () => {
