@@ -4,18 +4,24 @@ import http from "http";
 import path from "path";
 import fs from "fs";
 import crypto from "crypto";
+import { createRequire } from "module";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type, ThinkingLevel } from "@google/genai";
 import { MsEdgeTTS, OUTPUT_FORMAT } from "msedge-tts";
 import { WORDS } from "./src/data/words";
 
+const require = createRequire(import.meta.url);
+
 const app = express();
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), "users_db.json");
 const SHARED_DB_FILE = path.join(process.cwd(), "shared_resources.json");
+const DICT_CACHE_FILE = path.resolve(process.cwd(), "dict_cache.json");
+const MAX_DICT_CACHE_ENTRIES = 10000;
+const DEFAULT_GROQ_MODEL = "llama-3.3-70b-versatile";
 const AUDIO_CACHE_DIR = path.resolve(process.cwd(), "audio_cache");
 const MAX_AUDIO_CACHE_FILES = 3000;
-const TTS_TIMEOUT_MS = 8000;
+const TTS_TIMEOUT_MS = 10000;
 const MAX_TTS_TEXT_LENGTH = 1500;
 const DEFAULT_TTS_VOICE = "en-US-AriaNeural";
 const ALLOWED_TTS_VOICES = new Set([
@@ -51,10 +57,347 @@ function getDeepSeekApiKey(): string | null {
   return apiKey;
 }
 
+function getGroqApiKey(): string | null {
+  const apiKey = (process.env.GROQ_API_KEY || "").trim();
+  if (!apiKey || apiKey === "MY_GROQ_API_KEY") {
+    return null;
+  }
+  return apiKey;
+}
+
+function getGroqModel(): string {
+  return (process.env.GROQ_MODEL || "").trim() || DEFAULT_GROQ_MODEL;
+}
+
+// ============================================================================
+// Local ECDICT SQLite Dictionary (node:sqlite DatabaseSync, read-only, optional)
+// ============================================================================
+interface EcdictHit {
+  baseForm: string;
+  phonetic: string;
+  meaning: string;
+  pos?: string;
+}
+
+let ecdictDb: any = null;
+let ecdictExactStmt: any = null;
+let ecdictNoCaseStmt: any = null;
+let ecdictReady = false;
+let ecdictWordCount = 0;
+
+function initEcdictDatabase() {
+  try {
+    const rawEnvPath = (process.env.ECDICT_PATH || "").trim();
+    const dbPath = rawEnvPath
+      ? path.resolve(rawEnvPath)
+      : path.resolve(process.cwd(), "data", "stardict.db");
+
+    if (!fs.existsSync(dbPath)) {
+      console.log(`ECDICT SQLite not mounted (optional file not found at ${dbPath}).`);
+      return;
+    }
+
+    const sqliteMod = require("node:sqlite");
+    const DatabaseSync = sqliteMod?.DatabaseSync;
+    if (!DatabaseSync) {
+      console.warn("node:sqlite DatabaseSync unavailable in current Node runtime; skipping ECDICT.");
+      return;
+    }
+
+    const db = new DatabaseSync(dbPath, { readOnly: true });
+    const exactStmt = db.prepare(
+      "SELECT word, phonetic, definition, translation, pos, collins, oxford, tag, exchange FROM stardict WHERE word = ? LIMIT 1"
+    );
+    const noCaseStmt = db.prepare(
+      "SELECT word, phonetic, definition, translation, pos, collins, oxford, tag, exchange FROM stardict WHERE word = ? COLLATE NOCASE LIMIT 1"
+    );
+
+    let approxCount = 0;
+    try {
+      const countRow = db.prepare("SELECT MAX(rowid) AS cnt FROM stardict").get();
+      if (countRow && typeof countRow.cnt === "number") {
+        approxCount = countRow.cnt;
+      }
+    } catch {
+      // Ignore count probe failure on custom schemas
+    }
+
+    ecdictDb = db;
+    ecdictExactStmt = exactStmt;
+    ecdictNoCaseStmt = noCaseStmt;
+    ecdictReady = true;
+    ecdictWordCount = approxCount;
+    console.log(`ECDICT SQLite mounted read-only (${approxCount} entries) from ${dbPath}`);
+  } catch (err: any) {
+    ecdictDb = null;
+    ecdictExactStmt = null;
+    ecdictNoCaseStmt = null;
+    ecdictReady = false;
+    ecdictWordCount = 0;
+    console.warn("ECDICT SQLite unavailable, skipping gracefully:", err?.message || err);
+  }
+}
+
+initEcdictDatabase();
+
+function formatEcdictPhonetic(rawPhonetic: unknown): string {
+  const clean = String(rawPhonetic || "").trim();
+  if (!clean) return "";
+  if ((clean.startsWith("/") && clean.endsWith("/")) || (clean.startsWith("[") && clean.endsWith("]"))) {
+    return clean;
+  }
+  return `/${clean}/`;
+}
+
+function formatEcdictMeaning(rawTranslation: unknown, rawPos: unknown, rawDefinition: unknown): string {
+  const transText = String(rawTranslation || "")
+    .replace(/\\r\\n|\\n|\\r/g, "\n")
+    .trim();
+  if (transText) {
+    const lines = transText
+      .split(/\r?\n+/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length > 0) {
+      return lines.slice(0, 4).join("；");
+    }
+  }
+
+  const defText = String(rawDefinition || "")
+    .replace(/\\r\\n|\\n|\\r/g, "\n")
+    .trim();
+  if (defText) {
+    const posPrefix = String(rawPos || "").trim();
+    const firstDef = defText.split(/\r?\n+/)[0]?.trim() || "";
+    if (firstDef) {
+      return posPrefix ? `${posPrefix} ${firstDef}` : firstDef;
+    }
+  }
+  return "";
+}
+
+function generateInflectionCandidates(rawWord: string): string[] {
+  const lower = rawWord.trim().toLowerCase().replace(/^'+|'+$/g, "");
+  if (!lower) return [];
+  const candidates: string[] = [lower];
+
+  if (lower.endsWith("'s") || lower.endsWith("’s")) {
+    candidates.push(lower.slice(0, -2));
+  }
+  if (lower.endsWith("ies") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("ied") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("ier") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("iest") && lower.length > 5) candidates.push(lower.slice(0, -4) + "y");
+  if (lower.endsWith("ily") && lower.length > 4) candidates.push(lower.slice(0, -3) + "y");
+  if (lower.endsWith("es") && lower.length > 3) candidates.push(lower.slice(0, -2));
+  if (lower.endsWith("s") && lower.length > 2) candidates.push(lower.slice(0, -1));
+  if (lower.endsWith("ed") && lower.length > 3) {
+    candidates.push(lower.slice(0, -2));
+    candidates.push(lower.slice(0, -1));
+    if (lower.length > 4 && lower[lower.length - 3] === lower[lower.length - 4]) {
+      candidates.push(lower.slice(0, -3));
+    }
+  }
+  if (lower.endsWith("ing") && lower.length > 4) {
+    candidates.push(lower.slice(0, -3));
+    candidates.push(lower.slice(0, -3) + "e");
+    if (lower.length > 5 && lower[lower.length - 4] === lower[lower.length - 5]) {
+      candidates.push(lower.slice(0, -4));
+    }
+  }
+  if (lower.endsWith("est") && lower.length > 4) {
+    candidates.push(lower.slice(0, -3));
+    candidates.push(lower.slice(0, -2));
+    if (lower.length > 5 && lower[lower.length - 4] === lower[lower.length - 5]) {
+      candidates.push(lower.slice(0, -4));
+    }
+  }
+  if (lower.endsWith("er") && lower.length > 3) {
+    candidates.push(lower.slice(0, -2));
+    candidates.push(lower.slice(0, -1));
+    if (lower.length > 4 && lower[lower.length - 3] === lower[lower.length - 4]) {
+      candidates.push(lower.slice(0, -3));
+    }
+  }
+  if (lower.endsWith("ly") && lower.length > 4) {
+    candidates.push(lower.slice(0, -2));
+    candidates.push(lower.slice(0, -2) + "e");
+  }
+
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
+function queryEcdictRow(word: string): any | null {
+  if (!ecdictReady || !ecdictExactStmt || !ecdictNoCaseStmt) return null;
+  try {
+    return ecdictExactStmt.get(word) || ecdictNoCaseStmt.get(word) || null;
+  } catch {
+    return null;
+  }
+}
+
+function extractExchangeLemma(exchange: unknown): string {
+  const str = String(exchange || "");
+  if (!str) return "";
+  const match = str.match(/(?:^|\/)0:([^/]+)/);
+  return match?.[1]?.trim() || "";
+}
+
+function lookupEcdictWord(rawWord: string): EcdictHit | null {
+  if (!ecdictReady) return null;
+  const clean = rawWord.trim();
+  if (!clean) return null;
+
+  // 1. Direct lookup on exact word / NOCASE
+  const directRow = queryEcdictRow(clean);
+  if (directRow) {
+    const lemmaFromExchange = extractExchangeLemma(directRow.exchange);
+    const lemmaRow =
+      lemmaFromExchange && lemmaFromExchange.toLowerCase() !== String(directRow.word || "").toLowerCase()
+        ? queryEcdictRow(lemmaFromExchange)
+        : null;
+
+    const directMeaning = formatEcdictMeaning(
+      directRow.translation,
+      directRow.pos,
+      directRow.definition
+    );
+    const lemmaMeaning = lemmaRow
+      ? formatEcdictMeaning(lemmaRow.translation, lemmaRow.pos, lemmaRow.definition)
+      : "";
+
+    if (directMeaning || lemmaMeaning) {
+      return {
+        baseForm: String((lemmaRow && lemmaMeaning ? lemmaRow.word : directRow.word) || clean),
+        phonetic:
+          formatEcdictPhonetic(directRow.phonetic) ||
+          formatEcdictPhonetic(lemmaRow?.phonetic) ||
+          "",
+        meaning: directMeaning || lemmaMeaning,
+        pos: String(directRow.pos || lemmaRow?.pos || "").trim() || undefined,
+      };
+    }
+  }
+
+  // 2. Inflection stripping fallback (-s/-es/-ed/-ing/-er/-est/-ly)
+  const candidates = generateInflectionCandidates(clean);
+  for (const cand of candidates) {
+    if (cand === clean.toLowerCase()) continue;
+    const row = queryEcdictRow(cand);
+    if (!row) continue;
+    const meaning = formatEcdictMeaning(row.translation, row.pos, row.definition);
+    if (meaning) {
+      return {
+        baseForm: String(row.word || cand),
+        phonetic: formatEcdictPhonetic(row.phonetic),
+        meaning,
+        pos: String(row.pos || "").trim() || undefined,
+      };
+    }
+  }
+
+  return null;
+}
+
+// ============================================================================
+// Persistent Dictionary & Context Lookup Cache (./dict_cache.json, max 10000)
+// ============================================================================
+interface DictCacheEntry {
+  word: string;
+  baseForm: string;
+  phonetic: string;
+  meaning: string;
+  sentenceCn?: string;
+  source?: string;
+  modelUsed?: string;
+  updatedAt: number;
+}
+
+const dictCacheMap = new Map<string, DictCacheEntry>();
+let dictCacheFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+function loadDictCacheFromDisk() {
+  try {
+    if (!fs.existsSync(DICT_CACHE_FILE)) return;
+    const raw = fs.readFileSync(DICT_CACHE_FILE, "utf-8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      const entries = Object.entries(parsed).slice(-MAX_DICT_CACHE_ENTRIES);
+      for (const [k, v] of entries) {
+        if (v && typeof v === "object" && typeof (v as any).meaning === "string") {
+          dictCacheMap.set(k, v as DictCacheEntry);
+        }
+      }
+    }
+  } catch (err: any) {
+    console.warn("Failed to load dict_cache.json, starting fresh:", err?.message || err);
+  }
+}
+
+loadDictCacheFromDisk();
+
+function scheduleFlushDictCache() {
+  if (dictCacheFlushTimer) return;
+  dictCacheFlushTimer = setTimeout(async () => {
+    dictCacheFlushTimer = null;
+    try {
+      const obj: Record<string, DictCacheEntry> = {};
+      for (const [k, v] of dictCacheMap.entries()) {
+        obj[k] = v;
+      }
+      const tmpPath = `${DICT_CACHE_FILE}.tmp-${process.pid}-${Date.now()}`;
+      await fs.promises.writeFile(tmpPath, JSON.stringify(obj));
+      await fs.promises.rename(tmpPath, DICT_CACHE_FILE);
+    } catch (err) {
+      console.warn("Failed to flush dict_cache.json:", err);
+    }
+  }, 600);
+}
+
+function makeDictContextKey(word: string, sentence: string): string {
+  const normWord = word.trim().toLowerCase();
+  const normSentence = sentence.replace(/\s+/g, " ").trim();
+  const sentenceHash = crypto
+    .createHash("sha256")
+    .update(normSentence || normWord, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `ctx::${normWord}::${sentenceHash}`;
+}
+
+function makeDictBaseKey(word: string): string {
+  return `base::${word.trim().toLowerCase()}`;
+}
+
+function getDictCacheEntry(key: string): DictCacheEntry | null {
+  const hit = dictCacheMap.get(key);
+  if (!hit) return null;
+  // Refresh LRU recency
+  dictCacheMap.delete(key);
+  dictCacheMap.set(key, hit);
+  return hit;
+}
+
+function setDictCacheEntry(key: string, entry: DictCacheEntry) {
+  if (dictCacheMap.has(key)) {
+    dictCacheMap.delete(key);
+  }
+  dictCacheMap.set(key, entry);
+  while (dictCacheMap.size > MAX_DICT_CACHE_ENTRIES) {
+    const oldestKey = dictCacheMap.keys().next().value as string | undefined;
+    if (!oldestKey) break;
+    dictCacheMap.delete(oldestKey);
+  }
+  scheduleFlushDictCache();
+}
+
 function getEngineStatus() {
   return {
-    geminiConfigured: Boolean(getGeminiClient()),
+    groqConfigured: Boolean(getGroqApiKey()),
     deepseekConfigured: Boolean(getDeepSeekApiKey()),
+    geminiConfigured: Boolean(getGeminiClient()),
+    ecdictReady,
+    ecdictWordCount,
   };
 }
 
@@ -209,14 +552,18 @@ async function translateViaMyMemory(text: string): Promise<string> {
   if (!text.trim()) return "";
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5000);
+    const timer = setTimeout(() => controller.abort(), 4000);
     const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=en|zh-CN`;
     const resp = await fetch(url, { signal: controller.signal });
     clearTimeout(timer);
     if (!resp.ok) return "";
     const json: any = await resp.json();
     const translated = json?.responseData?.translatedText;
-    if (typeof translated === "string" && translated.trim()) {
+    if (
+      typeof translated === "string" &&
+      translated.trim() &&
+      !/MYMEMORY WARNING|INVALID|QUERY LENGTH|PLEASE SELECT/i.test(translated)
+    ) {
       return translated.trim();
     }
   } catch {
@@ -1648,211 +1995,382 @@ async function callDeepSeekWithTimeout({
   }
 }
 
-async function runAiWithDualEngine<T>({
-  preferredModel,
-  timeoutMs,
-  allowCrossEngineWhenKeyMissing = true,
-  runGemini,
-  runDeepSeek,
+async function callGroqWithTimeout({
+  systemPrompt,
+  userPrompt,
+  jsonMode = false,
+  maxTokens = 2048,
+  timeoutMs = 4500,
 }: {
-  preferredModel: string;
-  timeoutMs: number;
-  allowCrossEngineWhenKeyMissing?: boolean;
-  runGemini: (model: string, timeoutMs: number) => Promise<T>;
+  systemPrompt?: string;
+  userPrompt: string;
+  jsonMode?: boolean;
+  maxTokens?: number;
+  timeoutMs?: number;
+}): Promise<string> {
+  const apiKey = getGroqApiKey();
+  if (!apiKey) {
+    const err: any = new Error("服务端未配置 GROQ_API_KEY");
+    err.status = 503;
+    throw err;
+  }
+
+  const groqModel = getGroqModel();
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  try {
+    const messages: Array<{ role: "system" | "user"; content: string }> = [];
+    if (systemPrompt) {
+      messages.push({ role: "system", content: systemPrompt });
+    }
+    messages.push({ role: "user", content: userPrompt });
+
+    const body: Record<string, any> = {
+      model: groqModel,
+      messages,
+      max_tokens: maxTokens,
+      temperature: 0.25,
+    };
+    if (jsonMode) {
+      body.response_format = { type: "json_object" };
+    }
+
+    const resp = await fetch("https://api.groq.com/openai/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify(body),
+      signal: controller.signal,
+    });
+
+    const rawBody = await resp.text();
+    let parsedBody: any = null;
+    try {
+      parsedBody = rawBody ? JSON.parse(rawBody) : null;
+    } catch {
+      parsedBody = null;
+    }
+
+    if (!resp.ok) {
+      const apiErrMsg = parsedBody?.error?.message || rawBody.slice(0, 200) || resp.statusText;
+      const err: any = new Error(`Groq API 错误 (${resp.status}): ${apiErrMsg}`);
+      err.status = resp.status;
+      throw err;
+    }
+
+    const content = String(parsedBody?.choices?.[0]?.message?.content || "").trim();
+    if (!content) {
+      const err: any = new Error(`Groq (${groqModel}) 返回空响应`);
+      err.status = 502;
+      throw err;
+    }
+    return content;
+  } catch (err: any) {
+    if (err?.name === "AbortError") {
+      const timeoutErr: any = new Error(
+        `Groq (${groqModel}) 响应超时 (>${(timeoutMs / 1000).toFixed(1)}秒)`
+      );
+      timeoutErr.status = 504;
+      timeoutErr.name = "AbortError";
+      throw timeoutErr;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+type AiEngineName = "groq" | "deepseek" | "gemini";
+
+async function runAiWithFailover<T>({
+  preferredGeminiModel = "gemini-flash-latest",
+  groqTimeoutMs = 4500,
+  deepseekTimeoutMs = 6000,
+  geminiTimeoutMs = 4000,
+  runGroq,
+  runDeepSeek,
+  runGemini,
+}: {
+  preferredGeminiModel?: string;
+  groqTimeoutMs?: number;
+  deepseekTimeoutMs?: number;
+  geminiTimeoutMs?: number;
+  runGroq: (timeoutMs: number) => Promise<T>;
   runDeepSeek: (timeoutMs: number) => Promise<T>;
+  runGemini: (model: string, timeoutMs: number) => Promise<T>;
 }): Promise<{
   result: T;
   modelUsed: string;
-  engine: "gemini" | "deepseek";
+  engine: AiEngineName;
   fallbackUsed: boolean;
   primaryError?: string;
   latencyMs: number;
 }> {
-  const cleanModel = preferredModel.trim() || "gemini-flash-latest";
-  const ai = getGeminiClient();
-  const hasDeepSeek = Boolean(getDeepSeekApiKey());
+  const cleanGeminiModel =
+    preferredGeminiModel && !isDeepSeekModel(preferredGeminiModel) && !/^llama/i.test(preferredGeminiModel)
+      ? preferredGeminiModel.trim()
+      : "gemini-flash-latest";
 
-  if (!ai && !hasDeepSeek) {
+  const hasGroq = Boolean(getGroqApiKey());
+  const hasDeepSeek = Boolean(getDeepSeekApiKey());
+  const hasGemini = Boolean(getGeminiClient());
+
+  if (!hasGroq && !hasDeepSeek && !hasGemini) {
     const err: any = new Error(
-      "服务端未配置 GEMINI_API_KEY 或 DEEPSEEK_API_KEY，请在 Settings > Secrets 或 .env 中添加密钥后重试。"
+      "服务端未配置 GROQ_API_KEY、DEEPSEEK_API_KEY 或 GEMINI_API_KEY，请在 Settings > Secrets 或 .env 中配置后重试。"
     );
     err.status = 503;
     throw err;
   }
 
-  if (isDeepSeekModel(cleanModel)) {
-    if (!hasDeepSeek) {
-      if (allowCrossEngineWhenKeyMissing && ai) {
-        const started = Date.now();
-        const result = await runGemini("gemini-flash-latest", timeoutMs);
-        return {
-          result,
-          modelUsed: "gemini-flash-latest",
-          engine: "gemini",
-          fallbackUsed: true,
-          primaryError: "服务端未配置 DEEPSEEK_API_KEY，已切换至 gemini-flash-latest",
-          latencyMs: Date.now() - started,
-        };
-      }
-      const err: any = new Error(
-        "服务端未配置 DEEPSEEK_API_KEY，请在 Settings > Secrets 或 .env 中配置后重试。"
-      );
-      err.status = 503;
-      throw err;
-    }
+  const attempts: Array<{
+    engine: AiEngineName;
+    modelLabel: string;
+    run: () => Promise<T>;
+  }> = [];
 
+  // Strict failover priority: Groq (4500ms) -> DeepSeek (6000ms) -> Gemini (4000ms)
+  if (hasGroq) {
+    attempts.push({
+      engine: "groq",
+      modelLabel: getGroqModel(),
+      run: () => runGroq(groqTimeoutMs),
+    });
+  }
+  if (hasDeepSeek) {
+    attempts.push({
+      engine: "deepseek",
+      modelLabel: "deepseek-flash",
+      run: () => runDeepSeek(deepseekTimeoutMs),
+    });
+  }
+  if (hasGemini) {
+    attempts.push({
+      engine: "gemini",
+      modelLabel: cleanGeminiModel,
+      run: () => runGemini(cleanGeminiModel, geminiTimeoutMs),
+    });
+  }
+
+  let primaryError: string | undefined;
+  let lastError: any = null;
+
+  for (let i = 0; i < attempts.length; i++) {
+    const item = attempts[i];
     const started = Date.now();
     try {
-      const result = await runDeepSeek(timeoutMs);
+      const result = await item.run();
       return {
         result,
-        modelUsed: "deepseek-flash",
-        engine: "deepseek",
-        fallbackUsed: false,
+        modelUsed: item.modelLabel,
+        engine: item.engine,
+        fallbackUsed: i > 0,
+        primaryError,
         latencyMs: Date.now() - started,
       };
-    } catch (dsErr: any) {
-      const primaryFormatted = formatGeminiError(dsErr, "DeepSeek 请求失败");
-      if (ai) {
-        const fbStarted = Date.now();
-        const result = await runGemini("gemini-flash-latest", timeoutMs);
-        return {
-          result,
-          modelUsed: "gemini-flash-latest",
-          engine: "gemini",
-          fallbackUsed: true,
-          primaryError: primaryFormatted.message,
-          latencyMs: Date.now() - fbStarted,
-        };
+    } catch (err: any) {
+      lastError = err;
+      const formatted = formatGeminiError(err, `${item.engine} 请求失败`);
+      if (!primaryError) {
+        primaryError = formatted.message;
       }
-      throw dsErr;
+      if (i < attempts.length - 1) {
+        console.warn(
+          `AI failover: ${item.engine} (${item.modelLabel}) failed (${formatted.message}), switching to ${attempts[i + 1].engine}`
+        );
+      }
     }
   }
 
-  // Primary: Gemini model
-  if (!ai) {
-    if (allowCrossEngineWhenKeyMissing && hasDeepSeek) {
-      const started = Date.now();
-      const result = await runDeepSeek(timeoutMs);
-      return {
-        result,
-        modelUsed: "deepseek-flash",
-        engine: "deepseek",
-        fallbackUsed: true,
-        primaryError: "服务端未配置 GEMINI_API_KEY，已自动使用 deepseek-flash",
-        latencyMs: Date.now() - started,
-      };
-    }
-    const err: any = new Error(
-      "服务端未配置 GEMINI_API_KEY，请在 Settings > Secrets 或 .env 中配置后重试。"
-    );
-    err.status = 503;
-    throw err;
-  }
-
-  const started = Date.now();
-  try {
-    const result = await runGemini(cleanModel, timeoutMs);
-    return {
-      result,
-      modelUsed: cleanModel,
-      engine: "gemini",
-      fallbackUsed: false,
-      latencyMs: Date.now() - started,
-    };
-  } catch (gemErr: any) {
-    const primaryFormatted = formatGeminiError(gemErr, "Gemini 请求失败");
-    if (hasDeepSeek) {
-      console.warn(
-        `Gemini primary failed/timed out (${primaryFormatted.message}), failing over to deepseek-flash`
-      );
-      const fbStarted = Date.now();
-      const result = await runDeepSeek(timeoutMs);
-      return {
-        result,
-        modelUsed: "deepseek-flash",
-        engine: "deepseek",
-        fallbackUsed: true,
-        primaryError: primaryFormatted.message,
-        latencyMs: Date.now() - fbStarted,
-      };
-    }
-    throw gemErr;
-  }
+  throw lastError || new Error("所有 AI 引擎均暂不可用，请稍后重试。");
 }
 
-// API: Inspect configured server AI engines (boolean status only, never exposes keys)
+// API: Inspect configured server AI engines & local ECDICT readiness (never exposes keys)
 app.get("/api/reading/engine-status", (_req, res) => {
   res.json(getEngineStatus());
 });
 
-// API: Test AI engine connectivity (8s timeout + automatic failover to deepseek-flash)
+// API: Test AI engine connectivity across configured engines (Groq 4.5s / DeepSeek 6s / Gemini 4s)
 app.post("/api/reading/test-connection", async (req, res) => {
   const engines = getEngineStatus();
-  try {
-    const requestedModel =
-      typeof req.body?.model === "string" && req.body.model.trim()
-        ? req.body.model.trim()
-        : "gemini-flash-latest";
+  const requestedModel =
+    typeof req.body?.model === "string" && req.body.model.trim()
+      ? req.body.model.trim()
+      : "gemini-flash-latest";
+  const geminiModelToTest =
+    !isDeepSeekModel(requestedModel) && !/^llama/i.test(requestedModel)
+      ? requestedModel
+      : "gemini-flash-latest";
 
-    const routed = await runAiWithDualEngine<string>({
-      preferredModel: requestedModel,
-      timeoutMs: 8000,
-      allowCrossEngineWhenKeyMissing: false,
-      runGemini: async (modelName, timeoutMs) => {
-        const ai = getGeminiClient()!;
-        const response = await callGeminiWithTimeout(
-          ai,
-          modelName,
-          "Reply with OK only.",
-          { maxOutputTokens: 1024 },
-          timeoutMs
+  type EngineProbe = {
+    configured: boolean;
+    ok: boolean;
+    model?: string;
+    latencyMs?: number;
+    error?: string;
+  };
+
+  const probeGroq = async (): Promise<EngineProbe> => {
+    if (!engines.groqConfigured) return { configured: false, ok: false };
+    const started = Date.now();
+    try {
+      await callGroqWithTimeout({
+        userPrompt: "Reply with OK only.",
+        jsonMode: false,
+        maxTokens: 16,
+        timeoutMs: 4500,
+      });
+      return {
+        configured: true,
+        ok: true,
+        model: getGroqModel(),
+        latencyMs: Date.now() - started,
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        ok: false,
+        model: getGroqModel(),
+        latencyMs: Date.now() - started,
+        error: formatGeminiError(err, "Groq 连接失败").message,
+      };
+    }
+  };
+
+  const probeDeepSeek = async (): Promise<EngineProbe> => {
+    if (!engines.deepseekConfigured) return { configured: false, ok: false };
+    const started = Date.now();
+    try {
+      await callDeepSeekWithTimeout({
+        userPrompt: "Reply with OK only.",
+        jsonMode: false,
+        disableThinking: true,
+        maxTokens: 16,
+        timeoutMs: 6000,
+      });
+      return {
+        configured: true,
+        ok: true,
+        model: "deepseek-flash",
+        latencyMs: Date.now() - started,
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        ok: false,
+        model: "deepseek-flash",
+        latencyMs: Date.now() - started,
+        error: formatGeminiError(err, "DeepSeek 连接失败").message,
+      };
+    }
+  };
+
+  const probeGemini = async (): Promise<EngineProbe> => {
+    const ai = getGeminiClient();
+    if (!ai) return { configured: false, ok: false };
+    const started = Date.now();
+    try {
+      const response = await callGeminiWithTimeout(
+        ai,
+        geminiModelToTest,
+        "Reply with OK only.",
+        { maxOutputTokens: 256 },
+        4000
+      );
+      const replyText = (response.text ?? "").trim();
+      if (!replyText) {
+        const finishReason = response.candidates?.[0]?.finishReason;
+        throw new Error(
+          finishReason
+            ? `模型「${geminiModelToTest}」未返回有效文本（结束原因: ${finishReason}）`
+            : `模型「${geminiModelToTest}」返回空响应`
         );
-        const replyText = (response.text ?? "").trim();
-        if (!replyText) {
-          const finishReason = response.candidates?.[0]?.finishReason;
-          const err: any = new Error(
-            finishReason
-              ? `模型「${modelName}」未返回有效文本（结束原因: ${finishReason}）`
-              : `模型「${modelName}」返回空响应`
-          );
-          err.status = 502;
-          throw err;
-        }
-        return replyText;
-      },
-      runDeepSeek: async (timeoutMs) => {
-        return callDeepSeekWithTimeout({
-          userPrompt: "Reply with OK only.",
-          jsonMode: false,
-          disableThinking: true,
-          maxTokens: 64,
-          timeoutMs,
-        });
+      }
+      return {
+        configured: true,
+        ok: true,
+        model: geminiModelToTest,
+        latencyMs: Date.now() - started,
+      };
+    } catch (err: any) {
+      return {
+        configured: true,
+        ok: false,
+        model: geminiModelToTest,
+        latencyMs: Date.now() - started,
+        error: formatGeminiError(err, "Gemini 连接失败").message,
+      };
+    }
+  };
+
+  if (!engines.groqConfigured && !engines.deepseekConfigured && !engines.geminiConfigured) {
+    return res.status(503).json({
+      ok: false,
+      error: "服务端未配置 GROQ_API_KEY、DEEPSEEK_API_KEY 或 GEMINI_API_KEY，请在 Secrets 或 .env 中添加后重试。",
+      engines,
+      engineChecks: {
+        groq: { configured: false, ok: false },
+        deepseek: { configured: false, ok: false },
+        gemini: { configured: false, ok: false },
       },
     });
+  }
+
+  const [groqCheck, deepseekCheck, geminiCheck] = await Promise.all([
+    probeGroq(),
+    probeDeepSeek(),
+    probeGemini(),
+  ]);
+
+  const winner =
+    (groqCheck.ok && { engine: "groq", ...groqCheck }) ||
+    (deepseekCheck.ok && { engine: "deepseek", ...deepseekCheck }) ||
+    (geminiCheck.ok && { engine: "gemini", ...geminiCheck }) ||
+    null;
+
+  if (winner) {
+    const primaryWasConfiguredAndFailed =
+      (engines.groqConfigured && !groqCheck.ok) ||
+      (!engines.groqConfigured && engines.deepseekConfigured && !deepseekCheck.ok);
 
     return res.json({
       ok: true,
-      model: routed.modelUsed,
+      model: winner.model,
       requestedModel,
-      engine: routed.engine,
-      fallbackUsed: routed.fallbackUsed,
-      primaryError: routed.primaryError,
-      latencyMs: routed.latencyMs,
-      reply: routed.result,
+      engine: winner.engine,
+      fallbackUsed: primaryWasConfiguredAndFailed,
+      latencyMs: winner.latencyMs,
       engines,
+      engineChecks: {
+        groq: groqCheck,
+        deepseek: deepseekCheck,
+        gemini: geminiCheck,
+      },
     });
-  } catch (err: any) {
-    const { status, message } = formatGeminiError(
-      err,
-      "AI 连接测试失败，请检查服务端 GEMINI_API_KEY / DEEPSEEK_API_KEY 或网络连通性。"
-    );
-    return res.status(status).json({ ok: false, error: message, engines });
   }
+
+  const combinedErr =
+    groqCheck.error ||
+    deepseekCheck.error ||
+    geminiCheck.error ||
+    "所有已配置 AI 引擎均连接失败，请检查 API Key 或网络连通性。";
+
+  return res.status(502).json({
+    ok: false,
+    error: combinedErr,
+    engines,
+    engineChecks: {
+      groq: groqCheck,
+      deepseek: deepseekCheck,
+      gemini: geminiCheck,
+    },
+  });
 });
 
-// API: Generate personalized CEFR A2 short story (18s timeout + automatic failover to deepseek-flash)
+// API: Generate personalized CEFR A2 short story (Groq -> DeepSeek -> Gemini 4s fast failover)
 app.post("/api/reading/generate-story", async (req, res) => {
   try {
     const { username, model, activeStageId } = req.body || {};
@@ -1884,15 +2402,37 @@ Return strict JSON with keys: title, titleCn, paragraphs (array of { en, zh }), 
     const systemInstruction =
       "You are an expert ESL curriculum designer creating engaging CEFR A2 graded-reader stories with natural bilingual Chinese translations. Always return valid JSON only.";
 
-    const routed = await runAiWithDualEngine<{
+    const routed = await runAiWithFailover<{
       title: string;
       titleCn: string;
       paragraphs: Array<{ en: string; zh: string }>;
       usedWords: string[];
     }>({
-      preferredModel: selectedModel,
-      timeoutMs: 18000,
-      allowCrossEngineWhenKeyMissing: true,
+      preferredGeminiModel: selectedModel,
+      groqTimeoutMs: 7500,
+      deepseekTimeoutMs: 9000,
+      geminiTimeoutMs: 4000,
+      runGroq: async (timeoutMs) => {
+        const rawText = await callGroqWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          maxTokens: 2048,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
+      runDeepSeek: async (timeoutMs) => {
+        const rawText = await callDeepSeekWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          disableThinking: true,
+          maxTokens: 4096,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
       runGemini: async (modelName, timeoutMs) => {
         const ai = getGeminiClient()!;
         const response = await callGeminiWithTimeout(
@@ -1944,17 +2484,6 @@ Return strict JSON with keys: title, titleCn, paragraphs (array of { en, zh }), 
         }
         return extractJsonObject(rawText);
       },
-      runDeepSeek: async (timeoutMs) => {
-        const rawText = await callDeepSeekWithTimeout({
-          systemPrompt: systemInstruction,
-          userPrompt: prompt,
-          jsonMode: true,
-          disableThinking: true,
-          maxTokens: 4096,
-          timeoutMs,
-        });
-        return extractJsonObject(rawText);
-      },
     });
 
     const parsed = routed.result;
@@ -1982,7 +2511,7 @@ Return strict JSON with keys: title, titleCn, paragraphs (array of { en, zh }), 
   }
 });
 
-// API: Translate & cache Chinese translation for custom articles (18s timeout + dual-engine failover)
+// API: Translate & cache Chinese translation for custom articles (Groq -> DeepSeek -> Gemini 4s fast failover)
 app.post("/api/reading/translate-article", async (req, res) => {
   try {
     const { username, articleId, title, paragraphs, model } = req.body || {};
@@ -2052,10 +2581,32 @@ Return strict JSON only with format:
     const systemInstruction =
       "You are an expert English-to-Simplified-Chinese literary and news translator. Preserve exact paragraph alignment and return valid JSON only.";
 
-    const routed = await runAiWithDualEngine<{ titleCn?: string; translations?: string[] }>({
-      preferredModel: selectedModel,
-      timeoutMs: 18000,
-      allowCrossEngineWhenKeyMissing: true,
+    const routed = await runAiWithFailover<{ titleCn?: string; translations?: string[] }>({
+      preferredGeminiModel: selectedModel,
+      groqTimeoutMs: 7500,
+      deepseekTimeoutMs: 9000,
+      geminiTimeoutMs: 4000,
+      runGroq: async (timeoutMs) => {
+        const rawText = await callGroqWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          maxTokens: 4096,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
+      runDeepSeek: async (timeoutMs) => {
+        const rawText = await callDeepSeekWithTimeout({
+          systemPrompt: systemInstruction,
+          userPrompt: prompt,
+          jsonMode: true,
+          disableThinking: true,
+          maxTokens: 4096,
+          timeoutMs,
+        });
+        return extractJsonObject(rawText);
+      },
       runGemini: async (modelName, timeoutMs) => {
         const ai = getGeminiClient()!;
         const response = await callGeminiWithTimeout(
@@ -2092,17 +2643,6 @@ Return strict JSON only with format:
           err.status = 502;
           throw err;
         }
-        return extractJsonObject(rawText);
-      },
-      runDeepSeek: async (timeoutMs) => {
-        const rawText = await callDeepSeekWithTimeout({
-          systemPrompt: systemInstruction,
-          userPrompt: prompt,
-          jsonMode: true,
-          disableThinking: true,
-          maxTokens: 4096,
-          timeoutMs,
-        });
         return extractJsonObject(rawText);
       },
     });
@@ -2183,10 +2723,12 @@ Return strict JSON only with format:
   }
 });
 
-// API: Lookup contextual word phonetic & Chinese meaning (Dual-Engine 8s timeout -> Local Wordbook -> Public Free Translation)
+// API: Lookup contextual word phonetic & Chinese meaning
+// Supports mode: 'instant' (0ms cache / Stage1-3 / ECDICT), 'context' (Groq 4.5s -> DeepSeek 6s -> Gemini 4s), or 'full'
 app.post("/api/reading/lookup-word", async (req, res) => {
+  const startedAt = Date.now();
   try {
-    const { word, sentence, username, model } = req.body || {};
+    const { word, sentence, username, model, mode } = req.body || {};
     if (!word || typeof word !== "string") {
       return res.status(400).json({ error: "Word is required" });
     }
@@ -2195,7 +2737,30 @@ app.post("/api/reading/lookup-word", async (req, res) => {
     const cleanSentence = typeof sentence === "string" ? sentence.trim() : "";
     const selectedModel =
       typeof model === "string" && model.trim() ? model.trim() : "gemini-flash-latest";
+    const lookupMode: "instant" | "context" | "full" =
+      mode === "instant" || mode === "context" ? mode : "full";
 
+    const ctxCacheKey = makeDictContextKey(cleanWord, cleanSentence);
+    const baseCacheKey = makeDictBaseKey(cleanWord);
+    const cachedCtx = getDictCacheEntry(ctxCacheKey);
+
+    // 0. Exact (word + sentence) AI context cache hit -> 0ms instant return
+    if (cachedCtx && cachedCtx.meaning) {
+      return res.json({
+        word: cleanWord,
+        baseForm: cachedCtx.baseForm || cleanWord,
+        phonetic: cachedCtx.phonetic || `/${cleanWord.toLowerCase()}/`,
+        meaning: cachedCtx.meaning,
+        sentenceCn: cachedCtx.sentenceCn || "",
+        source: cachedCtx.source || "cache",
+        modelUsed: cachedCtx.modelUsed,
+        cached: true,
+        hasAiContext: true,
+        latencyMs: Date.now() - startedAt,
+      });
+    }
+
+    // 1. Millisecond local lookup: Stage 1~3 wordbooks + ECDICT SQLite + dict_cache base entry
     const db = readDB();
     const shared = readSharedDB();
     const user = username
@@ -2205,13 +2770,49 @@ app.post("/api/reading/lookup-word", async (req, res) => {
           db
         )
       : buildClientUserRecord(normalizeUserRecord({}, "guest"), shared, db);
+
     const localHit = lookupLocalVocabulary(cleanWord, user);
+    const ecdictHit = lookupEcdictWord(cleanWord);
+    const baseCacheHit = getDictCacheEntry(baseCacheKey);
+
+    const instantMeaning =
+      localHit?.meaning || ecdictHit?.meaning || baseCacheHit?.meaning || "";
+    const instantBaseForm =
+      localHit?.baseForm || ecdictHit?.baseForm || baseCacheHit?.baseForm || cleanWord;
+    const instantPhonetic =
+      localHit?.phonetic || ecdictHit?.phonetic || baseCacheHit?.phonetic || "";
+    const instantSource: "local" | "ecdict" | "cache" | undefined = localHit
+      ? "local"
+      : ecdictHit
+      ? "ecdict"
+      : baseCacheHit
+      ? "cache"
+      : undefined;
+
+    const engines = getEngineStatus();
+    const hasAnyAi =
+      engines.groqConfigured || engines.deepseekConfigured || engines.geminiConfigured;
+
+    if (lookupMode === "instant") {
+      return res.json({
+        word: cleanWord,
+        baseForm: instantBaseForm,
+        phonetic: instantPhonetic || `/${cleanWord.toLowerCase()}/`,
+        meaning: instantMeaning,
+        sentenceCn: "",
+        source: instantSource,
+        cached: Boolean(baseCacheHit && !localHit && !ecdictHit),
+        hasAiContext: false,
+        hasAnyAi,
+        ecdictReady: engines.ecdictReady,
+        latencyMs: Date.now() - startedAt,
+      });
+    }
 
     let aiWarning: string | undefined;
-    const engines = getEngineStatus();
 
-    // 1. If Gemini or DeepSeek API Key is configured, use Dual-Engine AI (8s strict timeout + automatic failover)
-    if (engines.geminiConfigured || engines.deepseekConfigured) {
+    // 2. High-speed AI contextual enrichment (Groq 4.5s -> DeepSeek 6s -> Gemini 4s)
+    if (hasAnyAi) {
       const prompt = `Analyze the English word "${cleanWord}" in the context of this sentence:
 "${cleanSentence || cleanWord}"
 
@@ -2225,15 +2826,37 @@ Return strict JSON with keys:
         "You are a concise, accurate English-Chinese contextual dictionary. Always return valid JSON only.";
 
       try {
-        const routed = await runAiWithDualEngine<{
+        const routed = await runAiWithFailover<{
           baseForm?: string;
           phonetic?: string;
           meaning?: string;
           sentenceCn?: string;
         }>({
-          preferredModel: selectedModel,
-          timeoutMs: 8000,
-          allowCrossEngineWhenKeyMissing: true,
+          preferredGeminiModel: selectedModel,
+          groqTimeoutMs: 4500,
+          deepseekTimeoutMs: 6000,
+          geminiTimeoutMs: 4000,
+          runGroq: async (timeoutMs) => {
+            const rawText = await callGroqWithTimeout({
+              systemPrompt: systemInstruction,
+              userPrompt: prompt,
+              jsonMode: true,
+              maxTokens: 512,
+              timeoutMs,
+            });
+            return extractJsonObject(rawText);
+          },
+          runDeepSeek: async (timeoutMs) => {
+            const rawText = await callDeepSeekWithTimeout({
+              systemPrompt: systemInstruction,
+              userPrompt: prompt,
+              jsonMode: true,
+              disableThinking: true,
+              maxTokens: 1024,
+              timeoutMs,
+            });
+            return extractJsonObject(rawText);
+          },
           runGemini: async (modelName, timeoutMs) => {
             const ai = getGeminiClient()!;
             const response = await callGeminiWithTimeout(
@@ -2265,30 +2888,57 @@ Return strict JSON with keys:
             }
             return extractJsonObject(rawText);
           },
-          runDeepSeek: async (timeoutMs) => {
-            const rawText = await callDeepSeekWithTimeout({
-              systemPrompt: systemInstruction,
-              userPrompt: prompt,
-              jsonMode: true,
-              disableThinking: true,
-              maxTokens: 1024,
-              timeoutMs,
-            });
-            return extractJsonObject(rawText);
-          },
         });
 
         const parsed = routed.result;
         if (parsed?.meaning) {
+          const resolvedSource =
+            routed.engine === "groq"
+              ? "groq"
+              : routed.engine === "deepseek"
+              ? "deepseek-flash"
+              : "gemini";
+          const resolvedBase = String(parsed.baseForm || instantBaseForm || cleanWord).trim();
+          const resolvedPhonetic = String(
+            parsed.phonetic || instantPhonetic || `/${cleanWord.toLowerCase()}/`
+          ).trim();
+          const resolvedMeaning = String(parsed.meaning).trim();
+          const resolvedSentenceCn = String(parsed.sentenceCn || "").trim();
+
+          const nowTs = Date.now();
+          setDictCacheEntry(ctxCacheKey, {
+            word: cleanWord,
+            baseForm: resolvedBase,
+            phonetic: resolvedPhonetic,
+            meaning: resolvedMeaning,
+            sentenceCn: resolvedSentenceCn,
+            source: resolvedSource,
+            modelUsed: routed.modelUsed,
+            updatedAt: nowTs,
+          });
+          if (!getDictCacheEntry(baseCacheKey) && !ecdictHit && !localHit) {
+            setDictCacheEntry(baseCacheKey, {
+              word: cleanWord,
+              baseForm: resolvedBase,
+              phonetic: resolvedPhonetic,
+              meaning: resolvedMeaning,
+              source: resolvedSource,
+              modelUsed: routed.modelUsed,
+              updatedAt: nowTs,
+            });
+          }
+
           return res.json({
             word: cleanWord,
-            baseForm: String(parsed.baseForm || cleanWord),
-            phonetic: String(parsed.phonetic || localHit?.phonetic || `/${cleanWord.toLowerCase()}/`),
-            meaning: String(parsed.meaning),
-            sentenceCn: String(parsed.sentenceCn || ""),
-            source: routed.engine === "deepseek" ? "deepseek-flash" : "gemini",
+            baseForm: resolvedBase,
+            phonetic: resolvedPhonetic,
+            meaning: resolvedMeaning,
+            sentenceCn: resolvedSentenceCn,
+            source: resolvedSource,
             modelUsed: routed.modelUsed,
             aiFallbackUsed: routed.fallbackUsed,
+            hasAiContext: true,
+            cached: false,
             latencyMs: routed.latencyMs,
           });
         }
@@ -2299,30 +2949,46 @@ Return strict JSON with keys:
       }
     }
 
-    // 2. Local wordbook + free public dictionary/translation fallback (guarantees Chinese meaning!)
-    const baseQuery = localHit?.baseForm || cleanWord;
+    // 3. Authoritative local / ECDICT fallback (NEVER overwrite ECDICT or Stage 1~3 with machine translation!)
+    const baseQuery = instantBaseForm || cleanWord;
     const [dictMeta, wordCnFallback, sentenceCnFallback] = await Promise.all([
       fetchDictionaryMeta(baseQuery),
-      localHit ? Promise.resolve(localHit.meaning) : translateViaMyMemory(cleanWord),
+      instantMeaning ? Promise.resolve(instantMeaning) : translateViaMyMemory(cleanWord),
       cleanSentence && cleanSentence.toLowerCase() !== cleanWord.toLowerCase()
         ? translateViaMyMemory(cleanSentence)
         : Promise.resolve(""),
     ]);
 
-    let finalMeaning = localHit?.meaning || wordCnFallback;
-    if (!localHit && finalMeaning && dictMeta.pos) {
+    let finalMeaning = instantMeaning || wordCnFallback;
+    if (!instantMeaning && finalMeaning && dictMeta.pos) {
       finalMeaning = `${dictMeta.pos} ${finalMeaning}`;
+    }
+
+    const finalPhonetic =
+      instantPhonetic || dictMeta.phonetic || `/${cleanWord.toLowerCase()}/`;
+
+    if (!instantMeaning && wordCnFallback) {
+      setDictCacheEntry(baseCacheKey, {
+        word: cleanWord,
+        baseForm: baseQuery,
+        phonetic: finalPhonetic,
+        meaning: finalMeaning,
+        source: "public-api",
+        updatedAt: Date.now(),
+      });
     }
 
     return res.json({
       word: cleanWord,
-      baseForm: localHit?.baseForm || cleanWord,
-      phonetic: localHit?.phonetic || dictMeta.phonetic || `/${cleanWord.toLowerCase()}/`,
+      baseForm: baseQuery,
+      phonetic: finalPhonetic,
       meaning: finalMeaning || `${cleanWord}（暂未查到释义）`,
       sentenceCn: sentenceCnFallback || "",
       audioUrl: dictMeta.audioUrl || undefined,
-      source: localHit ? "local" : "public-api",
+      source: instantSource || "public-api",
+      hasAiContext: false,
       warning: aiWarning,
+      latencyMs: Date.now() - startedAt,
     });
   } catch (err: any) {
     console.error("Lookup-word fatal error:", err);
@@ -2408,15 +3074,15 @@ async function evictOldAudioCacheIfNeeded(): Promise<void> {
   }
 }
 
-async function synthesizeEdgeTtsMp3(text: string, voice: string): Promise<Buffer> {
+async function synthesizeEdgeTtsMp3Once(text: string, voice: string): Promise<Buffer> {
   const escaped = escapeXmlForTts(text);
   if (!escaped) {
     throw new Error("Empty text after sanitization");
   }
 
   const tts = new MsEdgeTTS({
-    connectionTimeoutMs: 6500,
-    synthesisTimeoutMs: 7000,
+    connectionTimeoutMs: TTS_TIMEOUT_MS,
+    synthesisTimeoutMs: TTS_TIMEOUT_MS,
   });
 
   let audioStream: NodeJS.ReadableStream | null = null;
@@ -2440,7 +3106,7 @@ async function synthesizeEdgeTtsMp3(text: string, voice: string): Promise<Buffer
       };
 
       timeoutId = setTimeout(() => {
-        const timeoutErr = new Error("Edge TTS synthesis timed out after 8s");
+        const timeoutErr = new Error("Edge TTS synthesis timed out after 10s");
         (timeoutErr as any).code = "TTS_TIMEOUT";
         finishError(timeoutErr);
       }, TTS_TIMEOUT_MS);
@@ -2494,6 +3160,26 @@ async function synthesizeEdgeTtsMp3(text: string, voice: string): Promise<Buffer
     } catch {
       // ignore close errors
     }
+  }
+}
+
+async function synthesizeEdgeTtsMp3(text: string, voice: string): Promise<Buffer> {
+  try {
+    return await synthesizeEdgeTtsMp3Once(text, voice);
+  } catch (firstErr: any) {
+    const msg = String(firstErr?.message || "");
+    const code = String(firstErr?.code || "");
+    const isTransientConnOrTimeout =
+      code === "TTS_TIMEOUT" ||
+      /timeout|timed out|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket|websocket/i.test(msg);
+
+    if (!isTransientConnOrTimeout) {
+      throw firstErr;
+    }
+
+    console.warn(`Edge TTS first attempt failed (${msg}), retrying once quickly...`);
+    await new Promise((r) => setTimeout(r, 150));
+    return await synthesizeEdgeTtsMp3Once(text, voice);
   }
 }
 
@@ -2606,7 +3292,7 @@ async function handleTtsRequest(req: express.Request, res: express.Response) {
     if (!res.headersSent) {
       res.status(isTimeout ? 504 : 502).json({
         error: isTimeout
-          ? "Edge Neural TTS 合成超时（8秒）"
+          ? "Edge Neural TTS 合成超时（10秒）"
           : err?.message || "Edge Neural TTS 服务暂不可用",
         code: isTimeout ? "TTS_TIMEOUT" : "TTS_SYNTHESIS_FAILED",
       });

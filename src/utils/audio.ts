@@ -29,7 +29,7 @@ export interface SpeakOptions {
 const DEFAULT_VOICE: TtsVoice = 'en-US-AriaNeural';
 const MAX_BLOB_CACHE_SIZE = 250;
 const DICT_TIMEOUT_MS = 2500;
-const TTS_FETCH_TIMEOUT_MS = 8500;
+const TTS_FETCH_TIMEOUT_MS = 15000;
 
 const dictionaryCache: Record<string, DictionaryData> = {};
 const dictionaryInFlight = new Map<string, Promise<DictionaryData>>();

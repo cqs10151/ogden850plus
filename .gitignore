@@ -7,3 +7,8 @@ coverage/
 .env*
 !.env.example
 audio_cache/
+data/
+*.db
+users_db.json
+shared_resources.json
+dict_cache.json

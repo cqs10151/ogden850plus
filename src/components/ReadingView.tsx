@@ -90,9 +90,17 @@ interface WordLookupState {
   sentenceCn: string;
   audioUrl?: string;
   loading: boolean;
+  aiEnriching?: boolean;
   error?: string;
   warning?: string;
-  source?: 'gemini' | 'deepseek-flash' | 'local' | 'public-api';
+  source?:
+    | 'groq'
+    | 'deepseek-flash'
+    | 'gemini'
+    | 'ecdict'
+    | 'local'
+    | 'cache'
+    | 'public-api';
   modelUsed?: string;
   aiFallbackUsed?: boolean;
   added: boolean;
@@ -734,18 +742,13 @@ export default function ReadingView({
     lookupAbortRef.current?.abort();
     const controller = new AbortController();
     lookupAbortRef.current = controller;
-    let timedOut = false;
-    const timeoutId = window.setTimeout(() => {
-      timedOut = true;
-      controller.abort();
-    }, 8500);
 
     const sentence = extractSentenceAround(paragraphText, charOffset);
     setSelectedTokenKey(tokenKey);
 
     const localQuick = lookupWordFromMap(cleanWord, combinedLocalWordMap);
 
-    // Non-blocking immediate render if word exists in Stage 1/2/3 local wordbooks
+    // 0. Instant client-side render if word is in Stage 1/2/3 local wordbooks
     setLookup({
       clickedWord: cleanWord,
       baseForm: localQuick?.baseForm || cleanWord,
@@ -754,7 +757,8 @@ export default function ReadingView({
       meaning: localQuick?.meaning || '',
       sentenceCn: '',
       source: localQuick ? 'local' : undefined,
-      loading: true,
+      loading: !localQuick,
+      aiEnriching: Boolean(localQuick),
       added: false,
     });
 
@@ -771,12 +775,102 @@ export default function ReadingView({
       });
     });
 
+    let hasAuthoritativeMeaning = Boolean(localQuick?.meaning);
+    let instantData: any = null;
+
+    // 1. Millisecond Phase: Server-side dict_cache + Stage 1~3 + local ECDICT SQLite (<5ms)
+    const instantController = new AbortController();
+    const onParentAbort = () => instantController.abort();
+    controller.signal.addEventListener('abort', onParentAbort, { once: true });
+    const instantTimeoutId = window.setTimeout(() => {
+      instantController.abort();
+    }, 2500);
+
+    try {
+      const instantRes = await fetch('/api/reading/lookup-word', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: instantController.signal,
+        body: JSON.stringify({
+          word: cleanWord,
+          sentence,
+          username,
+          model: geminiModel,
+          mode: 'instant',
+        }),
+      });
+      if (instantRes.ok) {
+        instantData = await instantRes.json();
+      }
+    } catch (err: any) {
+      if (controller.signal.aborted || lookupAbortRef.current !== controller) return;
+    } finally {
+      window.clearTimeout(instantTimeoutId);
+      controller.signal.removeEventListener('abort', onParentAbort);
+    }
+
+    if (lookupAbortRef.current !== controller) return;
+
+    if (instantData) {
+      // Exact (word + sentence) AI context cache hit -> 0ms complete!
+      if (instantData.hasAiContext && instantData.meaning) {
+        setLookup((prev) => {
+          if (!prev || prev.clickedWord !== cleanWord) return prev;
+          return {
+            ...prev,
+            baseForm: instantData.baseForm || prev.baseForm,
+            phonetic:
+              instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+            meaning: instantData.meaning,
+            sentenceCn: instantData.sentenceCn || '',
+            source: instantData.source || 'cache',
+            modelUsed: instantData.modelUsed,
+            loading: false,
+            aiEnriching: false,
+            error: undefined,
+          };
+        });
+        return;
+      }
+
+      if (instantData.meaning) {
+        hasAuthoritativeMeaning = true;
+        setLookup((prev) => {
+          if (!prev || prev.clickedWord !== cleanWord) return prev;
+          return {
+            ...prev,
+            baseForm: instantData.baseForm || prev.baseForm,
+            phonetic:
+              instantData.phonetic || prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+            meaning: instantData.meaning,
+            source: instantData.source || prev.source || 'ecdict',
+            loading: false,
+            aiEnriching: Boolean(instantData.hasAnyAi || sentence),
+            error: undefined,
+          };
+        });
+      }
+    }
+
+    // 2. Background Phase: Fast AI contextual enrichment (Groq 4.5s -> DeepSeek 6s -> Gemini 4s)
+    let timedOut = false;
+    const contextTimeoutId = window.setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, 11500);
+
     try {
       const res = await fetch('/api/reading/lookup-word', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({ word: cleanWord, sentence, username, model: geminiModel }),
+        body: JSON.stringify({
+          word: cleanWord,
+          sentence,
+          username,
+          model: geminiModel,
+          mode: 'context',
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -786,25 +880,27 @@ export default function ReadingView({
 
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
+        const shouldUseNewMeaning = Boolean(
+          data.hasAiContext || !hasAuthoritativeMeaning
+        );
         return {
           ...prev,
-          baseForm: data.baseForm || localQuick?.baseForm || cleanWord,
+          baseForm: data.baseForm || prev.baseForm || cleanWord,
           phonetic:
             data.phonetic ||
             prev.phonetic ||
-            localQuick?.phonetic ||
             `/${cleanWord.toLowerCase()}/`,
-          meaning:
-            data.meaning ||
-            localQuick?.meaning ||
-            `${cleanWord}（暂未获取到中文释义）`,
-          sentenceCn: data.sentenceCn || '',
+          meaning: shouldUseNewMeaning
+            ? data.meaning || prev.meaning || `${cleanWord}（暂未获取到中文释义）`
+            : prev.meaning,
+          sentenceCn: data.sentenceCn || prev.sentenceCn || '',
           audioUrl: data.audioUrl || prev.audioUrl,
-          source: data.source,
-          modelUsed: data.modelUsed,
+          source: shouldUseNewMeaning ? data.source : prev.source,
+          modelUsed: data.modelUsed || prev.modelUsed,
           aiFallbackUsed: Boolean(data.aiFallbackUsed),
-          warning: data.warning,
+          warning: hasAuthoritativeMeaning ? undefined : data.warning,
           loading: false,
+          aiEnriching: false,
           error: undefined,
         };
       });
@@ -813,12 +909,31 @@ export default function ReadingView({
       if (err?.name === 'AbortError' && !timedOut) return;
 
       const fallbackWarning = timedOut
-        ? 'AI 查词超过 8 秒未响应，已切换本地/免费词典释义'
+        ? 'AI 语境补充超时，已保留本地词典释义'
         : err?.message;
 
-      // Emergency client-side fallback so even offline/timeout guarantees Chinese meaning
+      // If ECDICT or Stage 1~3 already rendered authoritative meaning, never overwrite it!
+      if (hasAuthoritativeMeaning) {
+        const sentCn =
+          sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
+            ? await translateClientFallback(sentence)
+            : '';
+        if (lookupAbortRef.current !== controller) return;
+        setLookup((prev) => {
+          if (!prev || prev.clickedWord !== cleanWord) return prev;
+          return {
+            ...prev,
+            sentenceCn: prev.sentenceCn || sentCn || '',
+            loading: false,
+            aiEnriching: false,
+          };
+        });
+        return;
+      }
+
+      // Emergency client-side fallback only when both local Stage 1~3 and ECDICT missed
       const [wordCn, sentCn] = await Promise.all([
-        localQuick ? Promise.resolve(localQuick.meaning) : translateClientFallback(cleanWord),
+        translateClientFallback(cleanWord),
         sentence && sentence.toLowerCase() !== cleanWord.toLowerCase()
           ? translateClientFallback(sentence)
           : Promise.resolve(''),
@@ -828,28 +943,29 @@ export default function ReadingView({
 
       setLookup((prev) => {
         if (!prev || prev.clickedWord !== cleanWord) return prev;
-        const resolvedMeaning = localQuick?.meaning || wordCn;
-        if (resolvedMeaning) {
+        if (wordCn) {
           return {
             ...prev,
-            baseForm: localQuick?.baseForm || cleanWord,
-            phonetic: prev.phonetic || localQuick?.phonetic || `/${cleanWord.toLowerCase()}/`,
-            meaning: resolvedMeaning,
+            baseForm: prev.baseForm || cleanWord,
+            phonetic: prev.phonetic || `/${cleanWord.toLowerCase()}/`,
+            meaning: wordCn,
             sentenceCn: sentCn || '',
-            source: localQuick ? 'local' : 'public-api',
+            source: 'public-api',
             warning: fallbackWarning,
             loading: false,
+            aiEnriching: false,
             error: undefined,
           };
         }
         return {
           ...prev,
           loading: false,
+          aiEnriching: false,
           error: fallbackWarning || '语境查词服务暂不可用，请稍后重试',
         };
       });
     } finally {
-      window.clearTimeout(timeoutId);
+      window.clearTimeout(contextTimeoutId);
     }
   };
 
@@ -868,7 +984,7 @@ export default function ReadingView({
     const ok = onAddWordToFSRS({
       word: wordToSave,
       phonetic: lookup.phonetic || undefined,
-      meaning: lookup.meaning || '阅读生词',
+      meaning: (lookup.meaning || '阅读生词').replace(/\s*\n+\s*/g, '；'),
       sentence: lookup.sentence,
       sentenceCn: lookup.sentenceCn || '',
     });
@@ -1902,22 +2018,30 @@ export default function ReadingView({
                   <div>
                     <div className="flex items-center justify-between text-[10px] font-semibold text-natural-muted">
                       <span>
-                        {lookup.source === 'deepseek-flash'
+                        {lookup.source === 'groq'
+                          ? `AI 语境释义 (Groq 极速${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                          : lookup.source === 'deepseek-flash'
                           ? `AI 语境释义 (deepseek-flash${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
                           : lookup.source === 'gemini'
                           ? `AI 语境释义 (Gemini${lookup.aiFallbackUsed ? ' · 自动切换' : ''})`
+                          : lookup.source === 'ecdict'
+                          ? 'ECDICT 本地权威词典'
                           : lookup.source === 'local'
                           ? '本地词库释义'
+                          : lookup.source === 'cache'
+                          ? '词库缓存释义'
                           : '在线词典释义'}
                       </span>
-                      {lookup.loading && (
+                      {(lookup.loading || lookup.aiEnriching) && (
                         <span className="inline-flex items-center gap-1 text-natural-primary">
                           <Loader2 className="h-3 w-3 animate-spin" />
-                          {lookup.meaning ? 'AI 补充语境中...' : '补充语境中...'}
+                          AI 补充语境中...
                         </span>
                       )}
                     </div>
-                    <p className="text-sm font-bold text-natural-dark mt-0.5">{lookup.meaning}</p>
+                    <p className="text-sm font-bold text-natural-dark mt-0.5 whitespace-pre-line">
+                      {lookup.meaning}
+                    </p>
                   </div>
 
                   <div className="rounded-xl bg-natural-light/35 border border-natural-border/30 p-2.5 text-xs space-y-1">

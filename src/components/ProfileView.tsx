@@ -70,10 +70,10 @@ interface ProfileViewProps {
 }
 
 const MODEL_PRESETS = [
-  'gemini-flash-latest',
+  'llama-3.3-70b-versatile',
   'deepseek-flash',
+  'gemini-flash-latest',
   'gemini-4-hydrogen',
-  'gemini-3.1-flash-lite',
 ];
 
 export default function ProfileView({
@@ -108,6 +108,10 @@ export default function ProfileView({
   const [testResult, setTestResult] = useState<{
     ok: boolean;
     message: string;
+    checks?: Record<
+      'groq' | 'deepseek' | 'gemini',
+      { configured: boolean; ok: boolean; latencyMs?: number; error?: string; model?: string }
+    >;
   } | null>(null);
   const [previewingVoice, setPreviewingVoice] = useState(false);
   const [ttsBackendReady, setTtsBackendReady] = useState<boolean | null>(null);
@@ -135,8 +139,12 @@ export default function ProfileView({
       .then((data) => {
         if (active && data && typeof data.geminiConfigured === 'boolean') {
           setEngineStatus({
-            geminiConfigured: Boolean(data.geminiConfigured),
+            groqConfigured: Boolean(data.groqConfigured),
             deepseekConfigured: Boolean(data.deepseekConfigured),
+            geminiConfigured: Boolean(data.geminiConfigured),
+            ecdictReady: Boolean(data.ecdictReady),
+            ecdictWordCount:
+              typeof data.ecdictWordCount === 'number' ? data.ecdictWordCount : undefined,
           });
         }
       })
@@ -263,26 +271,41 @@ export default function ProfileView({
 
       if (data?.engines && typeof data.engines.geminiConfigured === 'boolean') {
         setEngineStatus({
-          geminiConfigured: Boolean(data.engines.geminiConfigured),
+          groqConfigured: Boolean(data.engines.groqConfigured),
           deepseekConfigured: Boolean(data.engines.deepseekConfigured),
+          geminiConfigured: Boolean(data.engines.geminiConfigured),
+          ecdictReady: Boolean(data.engines.ecdictReady),
+          ecdictWordCount:
+            typeof data.engines.ecdictWordCount === 'number'
+              ? data.engines.ecdictWordCount
+              : undefined,
         });
       }
 
+      const engineLabelMap: Record<string, string> = {
+        groq: 'Groq 主引擎',
+        deepseek: 'DeepSeek 备用',
+        gemini: 'Gemini 兜底',
+      };
+
       if (res.ok && data?.ok) {
+        const label = engineLabelMap[data.engine] || data.engine || 'AI';
         const msg = data.fallbackUsed
-          ? `连接成功（已自动切换 ${data.model} · 耗时 ${data.latencyMs}ms）`
-          : `连接成功（模型 ${data.model} · 耗时 ${data.latencyMs}ms）`;
+          ? `连接成功（主引擎不可用，已切换 ${label} · ${data.model} · ${data.latencyMs}ms）`
+          : `连接成功（${label} · ${data.model} · 耗时 ${data.latencyMs}ms）`;
         setTestResult({
           ok: true,
           message: msg,
+          checks: data.engineChecks,
         });
       } else {
         const fallbackErr = rawText
           ? `连接失败 (HTTP ${res.status}): ${rawText.slice(0, 200)}`
-          : `连接失败 (HTTP ${res.status})，请检查服务端 GEMINI_API_KEY / DEEPSEEK_API_KEY 或模型名称。`;
+          : `连接失败 (HTTP ${res.status})，请检查服务端 GROQ_API_KEY / DEEPSEEK_API_KEY / GEMINI_API_KEY。`;
         setTestResult({
           ok: false,
           message: data?.error || fallbackErr,
+          checks: data?.engineChecks,
         });
       }
     } catch (err: any) {
@@ -917,25 +940,28 @@ export default function ProfileView({
             )}
           </div>
 
-          <div className="rounded-2xl bg-natural-light/35 border border-natural-border/30 p-3.5 text-xs text-natural-muted leading-relaxed space-y-2">
+          <div className="rounded-2xl bg-natural-light/35 border border-natural-border/30 p-3.5 text-xs text-natural-muted leading-relaxed space-y-2.5">
             <p>
-              支持 Gemini 与 DeepSeek（<code className="font-mono text-natural-dark">deepseek-flash</code> 极速备用）双引擎自动容灾：密钥由服务端环境变量 <code className="font-mono text-natural-dark">GEMINI_API_KEY</code> / <code className="font-mono text-natural-dark">DEEPSEEK_API_KEY</code> 安全托管；主引擎超时或异常时将自动切换备用引擎，未配置时也可使用内置故事与离线词典兜底。
+              三层 AI 容灾路由：<code className="font-mono text-natural-dark">Groq (4.5s)</code>{' '}
+              {'->'} <code className="font-mono text-natural-dark">DeepSeek (6s)</code>{' '}
+              {'->'} <code className="font-mono text-natural-dark">Gemini (4s)</code>
+              。点词查词优先毫秒返回本地词库 / ECDICT 释义，再异步补充 AI 语境与原句翻译。
             </p>
             {engineStatus && (
               <div className="flex flex-wrap items-center gap-2 pt-0.5">
                 <span
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
-                    engineStatus.geminiConfigured
+                    engineStatus.groqConfigured
                       ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
                       : 'bg-white border border-natural-border/50 text-natural-muted'
                   }`}
                 >
                   <span
                     className={`h-1.5 w-1.5 rounded-full ${
-                      engineStatus.geminiConfigured ? 'bg-emerald-500' : 'bg-natural-border'
+                      engineStatus.groqConfigured ? 'bg-emerald-500' : 'bg-natural-border'
                     }`}
                   />
-                  Gemini：{engineStatus.geminiConfigured ? '已配置' : '未配置'}
+                  Groq 主引擎：{engineStatus.groqConfigured ? '已配置' : '未配置'}
                 </span>
                 <span
                   className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
@@ -949,7 +975,38 @@ export default function ProfileView({
                       engineStatus.deepseekConfigured ? 'bg-emerald-500' : 'bg-natural-border'
                     }`}
                   />
-                  DeepSeek (deepseek-flash)：{engineStatus.deepseekConfigured ? '已配置' : '未配置'}
+                  DeepSeek 备用：{engineStatus.deepseekConfigured ? '已配置' : '未配置'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                    engineStatus.geminiConfigured
+                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      : 'bg-white border border-natural-border/50 text-natural-muted'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      engineStatus.geminiConfigured ? 'bg-emerald-500' : 'bg-natural-border'
+                    }`}
+                  />
+                  Gemini 兜底：{engineStatus.geminiConfigured ? '已配置' : '未配置'}
+                </span>
+                <span
+                  className={`inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-semibold ${
+                    engineStatus.ecdictReady
+                      ? 'bg-emerald-50 border border-emerald-200 text-emerald-800'
+                      : 'bg-white border border-natural-border/50 text-natural-muted'
+                  }`}
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      engineStatus.ecdictReady ? 'bg-emerald-500' : 'bg-amber-400'
+                    }`}
+                  />
+                  本地 ECDICT 词库：
+                  {engineStatus.ecdictReady
+                    ? `已挂载就绪${engineStatus.ecdictWordCount ? ` (${engineStatus.ecdictWordCount.toLocaleString()} 词)` : ''}`
+                    : '未挂载（已启用 Ogden 850 + 缓存兜底）'}
                 </span>
               </div>
             )}
@@ -961,7 +1018,7 @@ export default function ProfileView({
                 htmlFor="gemini-model-input"
                 className="text-xs font-bold text-natural-dark block"
               >
-                阅读生成与 AI 查词模型
+                兜底 / 指定推理模型（Groq 优先路由）
               </label>
 
               <div className="flex flex-wrap gap-1.5">
@@ -1013,30 +1070,62 @@ export default function ProfileView({
               {testingConn ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  正在测试 AI 引擎连接...
+                  正在检测 Groq / DeepSeek / Gemini 连通性...
                 </>
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  测试 API 连接
+                  测试全引擎 API 连通性
                 </>
               )}
             </button>
 
             {testResult && (
               <div
-                className={`flex items-start gap-2 rounded-2xl border p-3 text-xs font-semibold ${
+                className={`rounded-2xl border p-3 text-xs font-semibold space-y-2 ${
                   testResult.ok
                     ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
                     : 'border-natural-coral/30 bg-natural-coral/10 text-natural-coral'
                 }`}
               >
-                {testResult.ok ? (
-                  <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
-                ) : (
-                  <AlertCircle className="h-4 w-4 shrink-0 text-natural-coral mt-0.5" />
+                <div className="flex items-start gap-2">
+                  {testResult.ok ? (
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 mt-0.5" />
+                  ) : (
+                    <AlertCircle className="h-4 w-4 shrink-0 text-natural-coral mt-0.5" />
+                  )}
+                  <span className="leading-relaxed break-words">{testResult.message}</span>
+                </div>
+                {testResult.checks && (
+                  <div className="flex flex-wrap gap-1.5 pl-6 text-[11px] font-mono">
+                    {(['groq', 'deepseek', 'gemini'] as const).map((key) => {
+                      const c = testResult.checks?.[key];
+                      if (!c) return null;
+                      const title =
+                        key === 'groq' ? 'Groq' : key === 'deepseek' ? 'DeepSeek' : 'Gemini';
+                      return (
+                        <span
+                          key={key}
+                          title={c.error || c.model}
+                          className={`rounded-md px-2 py-0.5 border ${
+                            !c.configured
+                              ? 'bg-white/70 border-natural-border/50 text-natural-muted'
+                              : c.ok
+                              ? 'bg-white border-emerald-200 text-emerald-700'
+                              : 'bg-white border-natural-coral/40 text-natural-coral'
+                          }`}
+                        >
+                          {title}:{' '}
+                          {!c.configured
+                            ? '未配置'
+                            : c.ok
+                            ? `✓ ${c.latencyMs}ms`
+                            : '✗ 超时/异常'}
+                        </span>
+                      );
+                    })}
+                  </div>
                 )}
-                <span className="leading-relaxed break-words">{testResult.message}</span>
               </div>
             )}
           </div>
